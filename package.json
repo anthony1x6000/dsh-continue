@@ -1,6 +1,6 @@
 {
   "name": "dsh-continue",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Continue in-flight DeepSeek Harness sessions after DSH is killed or restarted",
   "keywords": [
     "deepseek-harness",

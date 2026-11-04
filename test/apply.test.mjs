@@ -33,7 +33,10 @@ function fakeHost(entries, { live = [], failing = [] } = {}) {
       readSession: async (id) => ({ header: entries.find((entry) => entry.header.id === id).header, events: byId.get(id) }),
     },
     sessionController: {
-      prompt: async (request) => {
+      // Real signature: the host session controller requires a cancellation
+      // signal as its second argument and aborts the call through it.
+      prompt: async (request, signal) => {
+        signal.throwIfAborted()
         if (failing.includes(request.sessionId)) throw new Error('provider down')
         prompts.push(request)
         return { accepted: true }
