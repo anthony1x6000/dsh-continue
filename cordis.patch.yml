@@ -1,0 +1,18 @@
+# Continue bundle: after a kill or restart, send one "continue" prompt to every
+# session that was mid-turn when DSH went down, then leave everything else alone.
+# Install: dsh plugin --profile web add "github:anthony1x6000/dsh-continue#main"
+#
+# Detection is durable, not process state: a session counts when its last turn
+# never closed (SIGKILL/crash) or closed as aborted with cause `disposed`
+# (graceful restart), and its newest event is younger than `maxAgeMinutes`.
+# Each session is attempted once per boot; a provider error is logged, never
+# retried.
+- insert:
+    - id: continue-inflight
+      name: 'dsh-continue'
+      config:
+        message: continue
+        maxAgeMinutes: 60
+        maxSessions: 5
+        staggerMs: 1500
+        startupDelayMs: 5000
