@@ -13,7 +13,8 @@ Subagent sessions are covered too: a child killed mid-delegation is woken
 through the host's subagent delivery, because the host owns those sessions and
 refuses an ordinary prompt for them. And a continue whose model answers with
 nothing is retried, so a thread that hit `The model failed to generate a
-response.` gets three more tries before the plugin gives up.
+response.` gets three more tries before the plugin gives up. Sessions with a
+goal still in progress are covered too — see [In-progress goals](#in-progress-goals).
 
 ## What counts as interrupted
 
@@ -26,12 +27,39 @@ Read from the durable session log, never from process state:
 | `error` `PI_AI_ERROR` / `EMPTY_RESPONSE` | the model produced nothing (`The model failed to generate a response.`) | yes |
 | `aborted` + cause `user` | you pressed stop | no |
 | `error` (any other code) / `completed` / `max-tokens` | finished business | no |
+| last turn closed, goal phase `active` | goal in progress, disarmed by the restart | yes (re-arm) |
+| goal phase `paused` / `blocked` / `complete`, or cleared | you stopped it, it needs you, or it is done | no |
 
-Only sessions whose newest event is younger than `maxAgeMinutes` (default 60)
-are continued, at most `maxSessions` per boot; cwd-less records and sessions
+Interrupted turns are continued only when their newest event is younger than
+`maxAgeMinutes` (default 60); in-progress goals are continued regardless of
+age — an active goal is durable intent to keep working. At most `maxSessions`
+top-level sessions are continued per boot; cwd-less records and sessions
 whose agent is currently **running** are skipped. A session that is merely
 loaded — the one your browser had open when the server restarted — is not
 running: it is exactly the thread that needs continuing.
+
+## In-progress goals
+
+Goal activation is process-local: after a restart every goal starts
+`disarmed`, so a session whose last goal round completed normally before the
+restart has no open turn to continue — and the round driver never queues
+another round, because driving requires an armed goal. The scan folds the
+durable `goal/change` state and, for a goal still in phase `active`, re-arms
+it through the goals service (`resume`):
+
+- **already loaded and idle** — the re-arm alone is enough; the round driver
+  queues the next round itself, with no `continue` prompt competing.
+- **not loaded, or killed mid-turn** — the usual prompt loads the session,
+  and the goal is re-armed right after it, so rounds continue once the
+  recovery turn ends.
+
+Paused, blocked, and complete goals are never touched. Without a `goals`
+service in the profile the scan degrades to the prompt alone. A resume that
+fails (for example the goal exhausted its round budget) is logged once and
+never retried that boot. Set `continueGoals: false` to park in-progress
+goals after a restart while still continuing interrupted turns.
+
+**Added in 0.3.0** — in-progress goal continuation (above).
 
 ## Subagent children
 
@@ -115,6 +143,7 @@ Every field is optional; the patch below is the default installed by
         retryBackoffMs: 1000       # base of the exponential retry backoff
         settleTimeoutMinutes: 30   # how long to wait for the turn end verdict
         continueSubagents: true    # wake interrupted subagent children too
+        continueGoals: true        # re-arm goals whose phase is still 'active'
         maxSubagentSessions: 3     # cap subagent children per boot
         enabled: true
 ```

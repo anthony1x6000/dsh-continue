@@ -4,7 +4,7 @@
 // stopped, or one that failed on its own, is finished business.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { inFlightTurn, isFreshInFlight, isResumableHeader, isSubagentHeader } from '../lib/index.js'
+import { inFlightTurn, inProgressGoal, isFreshInFlight, isResumableHeader, isSubagentHeader } from '../lib/index.js'
 
 const at = (time) => ({ time })
 const turnStart = (time) => ({ type: 'turn/start', ...at(time), data: { turn: 1 } })
@@ -70,4 +70,33 @@ test('a subagent header is recognised even without its origin flag', () => {
   assert.equal(isSubagentHeader({ id: 'c2', cwd: '/repo', delegationDepth: 2 }), true)
   assert.equal(isSubagentHeader({ id: 'p1', cwd: '/repo' }), false)
   assert.equal(isSubagentHeader(undefined), false)
+})
+
+test('an active-phase goal is in progress; paused/blocked/complete are not', () => {
+  const goalChange = (time, phase, revision = 1) => ({
+    type: 'goal/change', time,
+    data: {
+      kind: 'goal/change', version: 1, operation: phase === 'active' ? 'create' : 'pause',
+      goal: { id: 'g1', revision, objective: 'ship it', phase, maxGoalRounds: 10 },
+      roundsStarted: 2, createdAt: 1, updatedAt: time,
+    },
+  })
+  assert.deepEqual(inProgressGoal([goalChange(1, 'active')]), {
+    id: 'g1', revision: 1, phase: 'active', roundsStarted: 2, maxGoalRounds: 10,
+  })
+  assert.equal(inProgressGoal([goalChange(1, 'paused')]), undefined)
+  assert.equal(inProgressGoal([goalChange(1, 'blocked')]), undefined)
+  assert.equal(inProgressGoal([goalChange(1, 'complete')]), undefined)
+  // A later snapshot supersedes, and a clear tombstone ends the goal.
+  assert.equal(inProgressGoal([goalChange(1, 'active'), goalChange(2, 'paused', 2)]), undefined)
+  assert.deepEqual(
+    inProgressGoal([goalChange(1, 'paused'), goalChange(2, 'active', 3)]),
+    { id: 'g1', revision: 3, phase: 'active', roundsStarted: 2, maxGoalRounds: 10 },
+  )
+  const cleared = { type: 'goal/change', time: 3, data: { kind: 'goal/change', version: 1, operation: 'clear', cleared: { id: 'g1', revision: 4 }, clearedAt: 3 } }
+  assert.equal(inProgressGoal([goalChange(1, 'active'), cleared]), undefined)
+  // Malformed or foreign goal/change payloads are ignored, never fatal.
+  assert.equal(inProgressGoal([{ type: 'goal/change', time: 1, data: {} }]), undefined)
+  assert.equal(inProgressGoal([user(1)]), undefined)
+  assert.equal(inProgressGoal([]), undefined)
 })

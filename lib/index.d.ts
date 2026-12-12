@@ -24,6 +24,8 @@ export interface ContinueOptions {
   continueSubagents: boolean
   /** Cap on subagent children continued in one boot. */
   maxSubagentSessions: number
+  /** false never re-arms in-progress goals (interrupted turns still continue). */
+  continueGoals: boolean
 }
 
 /** Raw plugin config as written in a Cordis patch. */
@@ -39,6 +41,7 @@ export interface ContinueConfig {
   settleTimeoutMinutes?: number
   continueSubagents?: boolean
   maxSubagentSessions?: number
+  continueGoals?: boolean
 }
 
 /** A turn-end reason: what the turn actually ended as. */
@@ -70,6 +73,18 @@ export declare function isFreshInFlight(
   events: readonly { type?: string, time?: number, data?: unknown }[],
   window: { now: number, maxAgeMs: number },
 ): InFlightTurn | undefined
+
+/** The durable goal a log ends with, when its phase is still `active`. */
+export interface InProgressGoal {
+  id: string
+  revision: number
+  phase: 'active'
+  roundsStarted: number
+  maxGoalRounds: number | undefined
+}
+
+/** Fold the log's goal state; returns the goal only while it is in progress. */
+export declare function inProgressGoal(events: readonly { type?: string, time?: number, data?: unknown }[]): InProgressGoal | undefined
 
 /** Whether a session header belongs to a subagent child session. */
 export declare function isSubagentHeader(header: { origin?: string, delegationDepth?: number } | undefined | null): boolean

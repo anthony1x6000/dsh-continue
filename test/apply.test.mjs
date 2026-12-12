@@ -23,6 +23,16 @@ const noResponseTurn = (time) => [
   { type: 'turn/end', time, data: { turn: 1, reason: { kind: 'error', error: { message: 'The model failed to generate a response.', code: 'PI_AI_ERROR' } } } },
 ]
 
+const goalChange = (time, phase = 'active', revision = 1) => ({
+  type: 'goal/change', time,
+  data: {
+    kind: 'goal/change', version: 1, operation: 'create',
+    goal: { id: 'g1', revision, objective: 'ship it', phase, maxGoalRounds: 10 },
+    roundsStarted: 2, createdAt: 1, updatedAt: time,
+  },
+})
+const goalTurn = (time, phase = 'active') => [...closedTurn(time), goalChange(time + 1, phase)]
+
 function fakeHost(entries, {
   live = [],
   running = [],
@@ -35,8 +45,11 @@ function fakeHost(entries, {
   // Session ids whose turn end the test releases by hand (`host.finish`).
   manual = [],
   subagentFailing = [],
+  goals = true,
+  resumeFailing = [],
 } = {}) {
   const prompts = []
+  const resumes = []
   const subagentPrompts = []
   const logs = { info: [], warn: [] }
   const byId = new Map(entries.map((entry) => [entry.header.id, entry.events]))
@@ -74,6 +87,18 @@ function fakeHost(entries, {
       return () => set.delete(handler)
     },
     get(name) {
+      // Optional via ctx.get: the scan must work when no goals service exists,
+      // so `goals: false` removes it and the prompt alone remains.
+      if (name === 'goals' && goals) {
+        return {
+          get: (agent) => ({ id: 'g1', revision: 1, objective: 'ship it', phase: 'active', activation: 'disarmed', roundsStarted: 2, maxGoalRounds: 10, createdAt: 1, updatedAt: 2 }),
+          resume: (agent, ref) => {
+            if (resumeFailing.includes(agent.id)) throw new Error('goal exhausted 10 rounds')
+            resumes.push({ id: agent.id, ref })
+            return { id: 'g1', revision: 2, phase: 'active', activation: 'armed' }
+          },
+        }
+      }
       if (name === 'subagents') {
         return {
           async prompt(request) {
@@ -106,6 +131,7 @@ function fakeHost(entries, {
         signal.throwIfAborted()
         if (failing.includes(request.sessionId)) throw new Error('provider down')
         prompts.push(request)
+        if (!live.includes(request.sessionId)) live.push(request.sessionId)
         settle(request.sessionId)
         return { accepted: true }
       },
@@ -115,7 +141,7 @@ function fakeHost(entries, {
   const finish = (id, reason = { kind: 'completed' }) => {
     emit('session/event', sessionOf(id), { type: 'turn/end', time: Date.now(), data: { turn: 2, reason } })
   }
-  return { ctx, prompts, subagentPrompts, logs, finish }
+  return { ctx, prompts, resumes, subagentPrompts, logs, finish }
 }
 
 const options = (overrides = {}) => normalizeConfig({ staggerMs: 0, maxSessions: 5, retryBackoffMs: 0, ...overrides })
@@ -363,4 +389,80 @@ test('apply schedules the scan and clears its timer on dispose', async () => {
   await new Promise((resolve) => setTimeout(resolve, 40))
   dispose()
   assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-open'])
+})
+
+test('a finished session with an active goal is prompted, then its goal re-armed', async () => {
+  // The restart gap: activation is process-local and starts disarmed, so a
+  // goal whose last round completed normally would park forever. The scan
+  // loads the session with the usual prompt, then re-arms the goal so the
+  // round driver keeps going after that turn.
+  const host = fakeHost([{ header: header('s-goal'), events: goalTurn(NOW - 5 * MINUTE) }])
+
+  const continued = await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-goal'])
+  assert.deepEqual(host.resumes, [{ id: 's-goal', ref: { id: 'g1', revision: 1 } }])
+  assert.deepEqual(continued, ['s-goal'])
+})
+
+test('an already-loaded idle session with an active goal needs only the resume', async () => {
+  const host = fakeHost([{ header: header('s-live'), events: goalTurn(NOW - 5 * MINUTE) }], { live: ['s-live'] })
+
+  const continued = await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts, [], 'no ordinary prompt when the round driver can work directly')
+  assert.deepEqual(host.resumes.map((resume) => resume.id), ['s-live'])
+  assert.deepEqual(continued, ['s-live'])
+})
+
+test('paused goals stay parked; goal sessions ignore the interrupted-turn age window', async () => {
+  const host = fakeHost([
+    { header: header('s-paused'), events: goalTurn(NOW - 5 * MINUTE, 'paused') },
+    { header: header('s-old-goal'), events: goalTurn(NOW - 3 * 60 * MINUTE) },
+  ])
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-old-goal'])
+  assert.deepEqual(host.resumes.map((resume) => resume.id), ['s-old-goal'])
+})
+
+test('continueGoals: false leaves goal sessions parked', async () => {
+  const host = fakeHost([{ header: header('s-goal'), events: goalTurn(NOW - 5 * MINUTE) }])
+
+  await runContinue(host.ctx, options({ continueGoals: false }), NOW)
+
+  assert.deepEqual(host.prompts, [])
+  assert.deepEqual(host.resumes, [])
+})
+
+test('an in-flight turn on a goal session gets one prompt and one resume', async () => {
+  const events = [...openTurn(NOW - 2 * MINUTE), goalChange(NOW - MINUTE)]
+  const host = fakeHost([{ header: header('s-both'), events }])
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-both'])
+  assert.deepEqual(host.resumes.map((resume) => resume.id), ['s-both'])
+})
+
+test('without a goals service an active-goal session still gets the ordinary prompt', async () => {
+  const host = fakeHost([{ header: header('s-goal'), events: goalTurn(NOW - 5 * MINUTE) }], { goals: false })
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-goal'])
+  assert.deepEqual(host.resumes, [])
+})
+
+test('a failed goal resume is logged once and does not stop the scan', async () => {
+  const host = fakeHost([
+    { header: header('s-goal'), events: goalTurn(NOW - 5 * MINUTE) },
+    { header: header('s-open'), events: openTurn(NOW - 4 * MINUTE) },
+  ], { resumeFailing: ['s-goal'] })
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-goal', 's-open'])
+  assert.ok(host.logs.warn.some((line) => line.includes('s-goal') && line.includes('goal')))
 })
