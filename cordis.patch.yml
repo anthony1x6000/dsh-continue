@@ -9,6 +9,11 @@
 # response is retried up to `maxAttempts` (1 + 3 by default) with exponential
 # backoff; every other failure is logged, never retried. Interrupted subagent
 # children are continued through subagent delivery (`continueSubagents`).
+#
+# A top-level session whose goal phase is still `active` is continued too,
+# regardless of the age window: activation is process-local and starts
+# disarmed on boot, so the scan re-arms it via the goals service
+# (`continueGoals: false` leaves in-progress goals parked).
 - insert:
     - id: continue-inflight
       name: 'dsh-continue'
@@ -23,3 +28,4 @@
         settleTimeoutMinutes: 30
         continueSubagents: true
         maxSubagentSessions: 3
+        continueGoals: true
