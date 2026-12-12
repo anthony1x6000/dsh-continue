@@ -28,6 +28,20 @@ that are already live are skipped.
 Each session is attempted **once** per boot. A provider error is logged and
 never retried — a boot loop must not hammer a broken route.
 
+**Fixed in 0.1.2** — two bugs that each made the scan do nothing on a real
+host, both invisible to the fake-host tests:
+
+- The scan reads `ctx.sessions`/`ctx.agents` to skip live sessions, but neither
+  was in the plugin's Cordis `inject` list. On a real host that throws
+  `cannot get property "sessions" without inject` on the first candidate,
+  aborting the whole scan before any prompt. Both services are injected now.
+- The scan classified turns from `sessionQuery.readSession()`, which returns
+  the **replay view**: DSH repairs a crash-open turn with a synthetic
+  `turn/end: interrupted` before anyone reads it. A killed session therefore
+  looked finished, and only `aborted`+`disposed` shutdowns could ever be
+  continued. The scan now reads the durable log through
+  `sessionPersistence.open(id, 'read')`, where the open turn still exists.
+
 ## Install
 
 ```sh

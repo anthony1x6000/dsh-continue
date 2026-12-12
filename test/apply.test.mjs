@@ -2,7 +2,7 @@
 // which stay parked, and what one attempt costs when the provider is down.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { apply, normalizeConfig, runContinue } from '../lib/index.js'
+import { apply, inject, normalizeConfig, runContinue } from '../lib/index.js'
 
 const MINUTE = 60_000
 const NOW = 1_000_000_000
@@ -17,7 +17,7 @@ const closedTurn = (time) => [
   { type: 'turn/end', time, data: { turn: 1, reason: { kind: 'completed' } } },
 ]
 
-function fakeHost(entries, { live = [], failing = [] } = {}) {
+function fakeHost(entries, { live = [], failing = [], repaired = {} } = {}) {
   const prompts = []
   const logs = { info: [], warn: [] }
   const byId = new Map(entries.map((entry) => [entry.header.id, entry.events]))
@@ -30,7 +30,16 @@ function fakeHost(entries, { live = [], failing = [] } = {}) {
     agents: { get: (id) => (live.includes(id) ? { id } : undefined) },
     sessionQuery: {
       listSessions: async () => entries.map((entry) => ({ header: entry.header, live: live.includes(entry.header.id), persisted: true })),
-      readSession: async (id) => ({ header: entries.find((entry) => entry.header.id === id).header, events: byId.get(id) }),
+      // The replay view: DSH repairs an open tail turn with a synthetic
+      // `turn/end: interrupted`, so this view cannot prove a crash.
+      readSession: async (id) => ({ header: entries.find((entry) => entry.header.id === id).header, events: repaired[id] ?? byId.get(id) }),
+    },
+    sessionPersistence: {
+      open: async (id) => ({
+        id,
+        read: async () => ({ events: byId.get(id) }),
+        close: async () => {},
+      }),
     },
     sessionController: {
       // Real signature: the host session controller requires a cancellation
@@ -48,6 +57,16 @@ function fakeHost(entries, { live = [], failing = [] } = {}) {
 
 const options = (overrides = {}) => normalizeConfig({ staggerMs: 0, maxSessions: 5, ...overrides })
 
+test('every service the scan touches is declared in inject', () => {
+  // Cordis throws on `ctx.sessions` / `ctx.agents` unless they are injected.
+  // The fake host below is a plain object, so only this check catches the real
+  // host's "cannot get property \"sessions\" without inject" crash.
+  const declared = new Set(inject)
+  for (const service of ['sessionPersistence', 'sessionController', 'sessionQuery', 'sessions', 'agents']) {
+    assert.ok(declared.has(service), `${service} must be injected`)
+  }
+})
+
 test('a session killed mid-turn gets one "continue", a finished one stays parked', async () => {
   const host = fakeHost([
     { header: header('s-open'), events: openTurn(NOW - 5 * MINUTE) },
@@ -61,6 +80,21 @@ test('a session killed mid-turn gets one "continue", a finished one stays parked
   assert.equal(host.prompts[0].mode, 'queue')
   assert.deepEqual(host.prompts[0].content, [{ type: 'text', text: 'continue' }])
   assert.ok(host.prompts[0].requestId.length > 0, 'every prompt carries its own request id')
+})
+
+test('an open turn is detected from the durable log, not the repaired replay view', async () => {
+  // DSH appends a synthetic `turn/end: interrupted` whenever a crash-open turn
+  // is loaded for replay. A scan that trusts that view can never see a crash.
+  const durable = openTurn(NOW - 2 * MINUTE)
+  const host = fakeHost([{ header: header('s-crashed'), events: durable }], {
+    repaired: {
+      's-crashed': [...durable, { type: 'step/end', time: durable.at(-1).time, data: { turn: 1, step: 1 } }, { type: 'turn/end', time: durable.at(-1).time, data: { turn: 1, reason: { kind: 'interrupted' } } }],
+    },
+  })
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-crashed'])
 })
 
 test('subagents and sessions that are already live are never continued', async () => {
