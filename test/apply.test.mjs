@@ -17,19 +17,25 @@ const closedTurn = (time) => [
   { type: 'turn/end', time, data: { turn: 1, reason: { kind: 'completed' } } },
 ]
 
-function fakeHost(entries, { live = [], failing = [], repaired = {} } = {}) {
+function fakeHost(entries, { live = [], running = [], failing = [], repaired = {} } = {}) {
   const prompts = []
   const logs = { info: [], warn: [] }
   const byId = new Map(entries.map((entry) => [entry.header.id, entry.events]))
+  const loaded = (id) => live.includes(id) || running.includes(id)
   const ctx = {
     logger: {
       info: (line) => logs.info.push(String(line)),
       warn: (line) => logs.warn.push(String(line)),
     },
-    sessions: { get: (id) => (live.includes(id) ? { id } : undefined) },
-    agents: { get: (id) => (live.includes(id) ? { id } : undefined) },
+    sessions: { get: (id) => (loaded(id) ? { id } : undefined) },
+    agents: {
+      get: (id) => {
+        if (running.includes(id)) return { id, status: 'running' }
+        return loaded(id) ? { id, status: 'idle' } : undefined
+      },
+    },
     sessionQuery: {
-      listSessions: async () => entries.map((entry) => ({ header: entry.header, live: live.includes(entry.header.id), persisted: true })),
+      listSessions: async () => entries.map((entry) => ({ header: entry.header, live: loaded(entry.header.id), persisted: true })),
       // The replay view: DSH repairs an open tail turn with a synthetic
       // `turn/end: interrupted`, so this view cannot prove a crash.
       readSession: async (id) => ({ header: entries.find((entry) => entry.header.id === id).header, events: repaired[id] ?? byId.get(id) }),
@@ -58,11 +64,11 @@ function fakeHost(entries, { live = [], failing = [], repaired = {} } = {}) {
 const options = (overrides = {}) => normalizeConfig({ staggerMs: 0, maxSessions: 5, ...overrides })
 
 test('every service the scan touches is declared in inject', () => {
-  // Cordis throws on `ctx.sessions` / `ctx.agents` unless they are injected.
-  // The fake host below is a plain object, so only this check catches the real
-  // host's "cannot get property \"sessions\" without inject" crash.
+  // Cordis throws on `ctx.agents` unless it is injected. The fake host below is
+  // a plain object, so only this check catches the real host's
+  // "cannot get property \"agents\" without inject" crash.
   const declared = new Set(inject)
-  for (const service of ['sessionPersistence', 'sessionController', 'sessionQuery', 'sessions', 'agents']) {
+  for (const service of ['sessionPersistence', 'sessionController', 'sessionQuery', 'agents']) {
     assert.ok(declared.has(service), `${service} must be injected`)
   }
 })
@@ -97,15 +103,38 @@ test('an open turn is detected from the durable log, not the repaired replay vie
   assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-crashed'])
 })
 
-test('subagents and sessions that are already live are never continued', async () => {
+test('subagents are never continued', async () => {
   const host = fakeHost([
     { header: header('s-sub', { origin: 'subagent', delegationDepth: 1 }), events: openTurn(NOW - 2 * MINUTE) },
-    { header: header('s-live'), events: openTurn(NOW - 2 * MINUTE) },
-  ], { live: ['s-live'] })
+  ])
 
   await runContinue(host.ctx, options(), NOW)
 
   assert.deepEqual(host.prompts, [])
+})
+
+test('a session loaded for viewing is continued; its idle agent is not work in flight', async () => {
+  // After a restart the browser reopens the session it was showing, and DSH
+  // loads that session (and an idle agent) as soon as the client reconnects.
+  // That load is what the user wants resumed, not a reason to skip it.
+  const host = fakeHost([
+    { header: header('s-viewed'), events: openTurn(NOW - 2 * MINUTE) },
+  ], { live: ['s-viewed'] })
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-viewed'])
+})
+
+test('a session whose agent is actively running is left alone', async () => {
+  const host = fakeHost([
+    { header: header('s-busy'), events: openTurn(NOW - 2 * MINUTE) },
+    { header: header('s-crashed'), events: openTurn(NOW - 3 * MINUTE) },
+  ], { running: ['s-busy'] })
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-crashed'])
 })
 
 test('one shot: a failed continue is not retried and does not stop the others', async () => {

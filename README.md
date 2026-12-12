@@ -23,10 +23,18 @@ Read from the durable session log, never from process state:
 Only sessions whose newest event is younger than `maxAgeMinutes` (default 60)
 are continued, newest first, at most `maxSessions` per boot. Subagent children
 (`origin: subagent`, `delegationDepth > 0`), cwd-less records, and sessions
-that are already live are skipped.
+whose agent is currently **running** are skipped. A session that is merely
+loaded — the one your browser had open when the server restarted — is not
+running: it is exactly the thread that needs continuing.
 
 Each session is attempted **once** per boot. A provider error is logged and
 never retried — a boot loop must not hammer a broken route.
+
+**Fixed in 0.1.3** — a restart while you were watching a session never
+continued it. Reconnecting the browser loads that session (and an idle agent)
+within seconds of boot, and the scan treated any loaded session as busy and
+skipped it. It now skips only a session whose agent reports `status ===
+'running'`; the loaded-but-idle thread is continued like any other crash.
 
 **Fixed in 0.1.2** — two bugs that each made the scan do nothing on a real
 host, both invisible to the fake-host tests:
