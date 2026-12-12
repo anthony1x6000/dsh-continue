@@ -8,12 +8,22 @@ export interface ContinueOptions {
   message: string
   /** Newest-event age beyond which a session is left parked, in milliseconds. */
   maxAgeMs: number
-  /** Cap on sessions continued in one boot, newest first. */
+  /** Cap on top-level sessions continued in one boot, newest first. */
   maxSessions: number
   /** Pause between two continues, in milliseconds. */
   staggerMs: number
   /** Delay after boot before the scan starts, in milliseconds. */
   startupDelayMs: number
+  /** Total attempts per session when the model produces no response (1 + retries). */
+  maxAttempts: number
+  /** Base delay of the exponential backoff between no-response retries. */
+  retryBackoffMs: number
+  /** How long to wait for the continued turn to report its end; 0 returns at once. */
+  settleTimeoutMs: number
+  /** Whether interrupted subagent children are continued too. */
+  continueSubagents: boolean
+  /** Cap on subagent children continued in one boot. */
+  maxSubagentSessions: number
 }
 
 /** Raw plugin config as written in a Cordis patch. */
@@ -24,10 +34,22 @@ export interface ContinueConfig {
   maxSessions?: number
   staggerMs?: number
   startupDelayMs?: number
+  maxAttempts?: number
+  retryBackoffMs?: number
+  settleTimeoutMinutes?: number
+  continueSubagents?: boolean
+  maxSubagentSessions?: number
+}
+
+/** A turn-end reason: what the turn actually ended as. */
+export interface TurnEndReason {
+  kind?: string
+  reason?: { kind?: string }
+  error?: { message?: string, code?: string }
 }
 
 /** Why a turn counts as interrupted. */
-export type InFlightTurn = { kind: 'open' } | { kind: 'shutdown' }
+export type InFlightTurn = { kind: 'open' } | { kind: 'shutdown' } | { kind: 'no-response' }
 
 /** Cordis plugin name. */
 export declare const name: 'continue-inflight'
@@ -36,6 +58,9 @@ export declare const inject: readonly string[]
 
 /** Normalize profile config into {@link ContinueOptions}. */
 export declare function normalizeConfig(config?: ContinueConfig): ContinueOptions
+
+/** Whether a turn-end reason means the model produced no response at all. */
+export declare function isNoResponseFailure(reason: TurnEndReason | undefined): boolean
 
 /** Classify the last turn of a session log. */
 export declare function inFlightTurn(events: readonly { type?: string, time?: number, data?: unknown }[]): InFlightTurn | undefined
@@ -46,8 +71,14 @@ export declare function isFreshInFlight(
   window: { now: number, maxAgeMs: number },
 ): InFlightTurn | undefined
 
+/** Whether a session header belongs to a subagent child session. */
+export declare function isSubagentHeader(header: { origin?: string, delegationDepth?: number } | undefined | null): boolean
+
 /** Whether a session header names a thread this plugin may wake. */
 export declare function isResumableHeader(header: { cwd?: string, origin?: string, delegationDepth?: number } | undefined | null): boolean
+
+/** Delay before retrying a no-response attempt: exponential, jittered, capped. */
+export declare function retryDelay(baseMs: number, attempt: number): number
 
 /** Scan stored sessions once and continue the interrupted ones. */
 export declare function runContinue(
