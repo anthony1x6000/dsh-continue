@@ -1,6 +1,6 @@
 {
   "name": "dsh-continue",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Continue in-flight DeepSeek Harness sessions, including subagent children, after DSH is killed or restarted",
   "keywords": [
     "deepseek-harness",

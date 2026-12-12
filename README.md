@@ -139,3 +139,5 @@ node --test test/*.test.mjs
 ```
 
 No dependencies, no build step: the plugin is plain ESM.
+
+Continues are settled concurrently: a long-running continue no longer blocks later sessions in the boot scan.
