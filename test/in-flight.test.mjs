@@ -4,7 +4,7 @@
 // stopped, or one that failed on its own, is finished business.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { inFlightTurn, isFreshInFlight, isResumableHeader } from '../lib/index.js'
+import { inFlightTurn, isFreshInFlight, isResumableHeader, isSubagentHeader } from '../lib/index.js'
 
 const at = (time) => ({ time })
 const turnStart = (time) => ({ type: 'turn/start', ...at(time), data: { turn: 1 } })
@@ -27,9 +27,21 @@ test('a turn the human stopped is not in flight', () => {
 
 test('a completed, failed, or turn-less session is not in flight', () => {
   assert.equal(inFlightTurn([turnStart(1), turnEnd(2, { kind: 'completed' })]), undefined)
-  assert.equal(inFlightTurn([turnStart(1), turnEnd(2, { kind: 'error', error: { message: '400' } })]), undefined)
+  assert.equal(inFlightTurn([turnStart(1), turnEnd(2, { kind: 'error', error: { message: '400', code: 'AUTH' } })]), undefined)
   assert.equal(inFlightTurn([user(1)]), undefined)
   assert.equal(inFlightTurn([]), undefined)
+})
+
+test('a turn the model failed to answer is in flight again', () => {
+  // "The model failed to generate a response" (PI_AI_ERROR) and an explicit
+  // EMPTY_RESPONSE both mean no work happened: the thread still needs its
+  // answer, so the scan continues it like a crash.
+  const failed = (error) => [turnStart(1), turnEnd(2, { kind: 'error', error })]
+  assert.deepEqual(inFlightTurn(failed({ message: 'The model failed to generate a response.', code: 'PI_AI_ERROR' })), { kind: 'no-response' })
+  assert.deepEqual(inFlightTurn(failed({ message: 'empty completion', code: 'EMPTY_RESPONSE' })), { kind: 'no-response' })
+  assert.deepEqual(inFlightTurn([turnStart(1), turnEnd(2, { kind: 'error', error: { message: 'The model failed to generate a response.' } })]), { kind: 'no-response' })
+  assert.equal(inFlightTurn(failed({ message: 'context window exceeded', code: 'CONTEXT' })), undefined)
+  assert.equal(inFlightTurn(failed({ message: 'The model said no', code: 'SERVER' })), undefined)
 })
 
 test('a finished turn stays finished even when later log-only events land', () => {
@@ -45,9 +57,17 @@ test('only in-flight turns inside the age window are continued', () => {
   assert.equal(isFreshInFlight([], { now, maxAgeMs: 60 * minute }), undefined)
 })
 
-test('subagent children and cwd-less records are never continued', () => {
+test('subagent children are continuable, cwd-less records are not', () => {
   assert.equal(isResumableHeader({ id: 's1', cwd: '/repo' }), true)
-  assert.equal(isResumableHeader({ id: 's2', cwd: '/repo', origin: 'subagent' }), false)
-  assert.equal(isResumableHeader({ id: 's3', cwd: '/repo', delegationDepth: 1 }), false)
+  assert.equal(isResumableHeader({ id: 's2', cwd: '/repo', origin: 'subagent' }), true)
+  assert.equal(isResumableHeader({ id: 's3', cwd: '/repo', delegationDepth: 1, parentSession: 's1' }), true)
   assert.equal(isResumableHeader({ id: 's4' }), false)
+  assert.equal(isResumableHeader(undefined), false)
+})
+
+test('a subagent header is recognised even without its origin flag', () => {
+  assert.equal(isSubagentHeader({ id: 'c1', cwd: '/repo', origin: 'subagent', delegationDepth: 1 }), true)
+  assert.equal(isSubagentHeader({ id: 'c2', cwd: '/repo', delegationDepth: 2 }), true)
+  assert.equal(isSubagentHeader({ id: 'p1', cwd: '/repo' }), false)
+  assert.equal(isSubagentHeader(undefined), false)
 })

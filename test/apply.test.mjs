@@ -1,5 +1,6 @@
 // End-to-end behaviour against a fake host: which sessions get a "continue",
-// which stay parked, and what one attempt costs when the provider is down.
+// which stay parked, how subagents are woken, and what one attempt costs when
+// the provider is down.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { apply, inject, normalizeConfig, runContinue } from '../lib/index.js'
@@ -8,6 +9,7 @@ const MINUTE = 60_000
 const NOW = 1_000_000_000
 
 const header = (id, extra = {}) => ({ id, cwd: '/repo', createdAt: NOW - 60 * MINUTE, isSeeded: false, ...extra })
+const request = (time) => [{ type: 'request/header', time, data: { provider: 'deepseek', model: 'deepseek-chat' } }]
 const openTurn = (time) => [
   { type: 'turn/start', time, data: { turn: 1 } },
   { type: 'user/message', time, data: {} },
@@ -16,12 +18,41 @@ const closedTurn = (time) => [
   { type: 'turn/start', time, data: { turn: 1 } },
   { type: 'turn/end', time, data: { turn: 1, reason: { kind: 'completed' } } },
 ]
+const noResponseTurn = (time) => [
+  { type: 'turn/start', time, data: { turn: 1 } },
+  { type: 'turn/end', time, data: { turn: 1, reason: { kind: 'error', error: { message: 'The model failed to generate a response.', code: 'PI_AI_ERROR' } } } },
+]
 
-function fakeHost(entries, { live = [], running = [], failing = [], repaired = {} } = {}) {
+function fakeHost(entries, {
+  live = [],
+  running = [],
+  failing = [],
+  repaired = {},
+  // sessionId -> turn-end reasons the NEXT continue turns report, in order.
+  turns = {},
+  // Session ids whose continued turn never reports a finished turn.
+  silent = [],
+  subagentFailing = [],
+} = {}) {
   const prompts = []
+  const subagentPrompts = []
   const logs = { info: [], warn: [] }
   const byId = new Map(entries.map((entry) => [entry.header.id, entry.events]))
   const loaded = (id) => live.includes(id) || running.includes(id)
+  const listeners = new Map()
+  const emit = (event, ...args) => {
+    for (const handler of [...listeners.get(event) ?? []]) handler(...args)
+  }
+  const sessionOf = (id) => ({ header: entries.find((entry) => entry.header.id === id).header, seq: 1 })
+  const queued = new Map(Object.entries(turns).map(([id, reasons]) => [id, [...reasons]]))
+  const settle = (id) => {
+    if (silent.includes(id)) return
+    const queue = queued.get(id) ?? []
+    const reason = queue.length > 0 ? queue.shift() : { kind: 'completed' }
+    // The host publishes the committed turn end; deliver it after the prompt
+    // resolves so the watcher installed before the prompt sees it.
+    Promise.resolve().then(() => emit('session/event', sessionOf(id), { type: 'turn/end', time: Date.now(), data: { turn: 2, reason } }))
+  }
   const ctx = {
     logger: {
       info: (line) => logs.info.push(String(line)),
@@ -33,6 +64,25 @@ function fakeHost(entries, { live = [], running = [], failing = [], repaired = {
         if (running.includes(id)) return { id, status: 'running' }
         return loaded(id) ? { id, status: 'idle' } : undefined
       },
+    },
+    on(event, handler) {
+      const set = listeners.get(event) ?? new Set()
+      listeners.set(event, set)
+      set.add(handler)
+      return () => set.delete(handler)
+    },
+    get(name) {
+      if (name === 'subagents') {
+        return {
+          async prompt(request) {
+            if (subagentFailing.includes(request.childSessionId)) throw new Error('subagent delivery refused')
+            subagentPrompts.push(request)
+            settle(request.childSessionId)
+            return { messageId: `m-${request.childSessionId}` }
+          },
+        }
+      }
+      return undefined
     },
     sessionQuery: {
       listSessions: async () => entries.map((entry) => ({ header: entry.header, live: loaded(entry.header.id), persisted: true })),
@@ -54,14 +104,15 @@ function fakeHost(entries, { live = [], running = [], failing = [], repaired = {
         signal.throwIfAborted()
         if (failing.includes(request.sessionId)) throw new Error('provider down')
         prompts.push(request)
+        settle(request.sessionId)
         return { accepted: true }
       },
     },
   }
-  return { ctx, prompts, logs }
+  return { ctx, prompts, subagentPrompts, logs }
 }
 
-const options = (overrides = {}) => normalizeConfig({ staggerMs: 0, maxSessions: 5, ...overrides })
+const options = (overrides = {}) => normalizeConfig({ staggerMs: 0, maxSessions: 5, retryBackoffMs: 0, ...overrides })
 
 test('every service the scan touches is declared in inject', () => {
   // Cordis throws on `ctx.agents` unless it is injected. The fake host below is
@@ -103,14 +154,121 @@ test('an open turn is detected from the durable log, not the repaired replay vie
   assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-crashed'])
 })
 
-test('subagents are never continued', async () => {
+test('a session whose last turn produced no response is continued', async () => {
   const host = fakeHost([
-    { header: header('s-sub', { origin: 'subagent', delegationDepth: 1 }), events: openTurn(NOW - 2 * MINUTE) },
+    { header: header('s-empty'), events: [...request(NOW - 2 * MINUTE), ...noResponseTurn(NOW - 2 * MINUTE)] },
+    { header: header('s-failed'), events: [{ type: 'turn/start', time: NOW - 2 * MINUTE, data: { turn: 1 } }, { type: 'turn/end', time: NOW - 2 * MINUTE, data: { turn: 1, reason: { kind: 'error', error: { message: 'unauthorized', code: 'AUTH' } } } }] },
   ])
 
   await runContinue(host.ctx, options(), NOW)
 
-  assert.deepEqual(host.prompts, [])
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-empty'], 'a real failure stays parked')
+})
+
+test('a subagent child killed mid-turn is continued through subagent delivery', async () => {
+  const host = fakeHost([
+    { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...request(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
+  ])
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts, [], 'a subagent session is never prompted through the top-level controller')
+  assert.deepEqual(host.subagentPrompts.map((prompt) => prompt.childSessionId), ['s-child'])
+  assert.deepEqual(host.subagentPrompts[0].content, [{ type: 'text', text: 'continue' }])
+  assert.equal(host.subagentPrompts[0].delivery, 'queue', 'the host control schema requires a delivery mode')
+  assert.ok(host.subagentPrompts[0].requestId.length > 0)
+})
+
+test('a subagent child of a session continued in the same boot is left to its parent', async () => {
+  const host = fakeHost([
+    { header: header('s-parent'), events: openTurn(NOW - 3 * MINUTE) },
+    { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...request(NOW - 3 * MINUTE), ...openTurn(NOW - 3 * MINUTE)] },
+  ])
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-parent'])
+  assert.deepEqual(host.subagentPrompts, [], 'the parent redoes the delegation itself')
+})
+
+test('a mirrored child transcript that never talked to a model is left alone', async () => {
+  // The Claude driver mirrors its in-process subagents into child sessions; a
+  // mirror has no model request of its own, so prompting it would start a new
+  // agent inside someone else's transcript.
+  const host = fakeHost([
+    { header: header('s-mirror', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: openTurn(NOW - 2 * MINUTE) },
+  ])
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.subagentPrompts, [])
+})
+
+test('continueSubagents:false parks every child session', async () => {
+  const host = fakeHost([
+    { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...request(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
+  ])
+
+  await runContinue(host.ctx, options({ continueSubagents: false }), NOW)
+
+  assert.deepEqual(host.subagentPrompts, [])
+})
+
+test('a no-response turn is retried up to maxAttempts and then reported', async () => {
+  const noResponse = { kind: 'error', error: { message: 'The model failed to generate a response.', code: 'PI_AI_ERROR' } }
+  const host = fakeHost([
+    { header: header('s-flaky'), events: openTurn(NOW - 2 * MINUTE) },
+  ], { turns: { 's-flaky': [noResponse, noResponse, noResponse, noResponse] } })
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.equal(host.prompts.length, 4, 'one try plus three retries')
+  assert.equal(host.logs.warn.filter((line) => /no response/i.test(line)).length, 4)
+})
+
+test('the retries stop as soon as a continued turn produces an answer', async () => {
+  const noResponse = { kind: 'error', error: { message: 'The model failed to generate a response.', code: 'PI_AI_ERROR' } }
+  const host = fakeHost([
+    { header: header('s-recovered'), events: openTurn(NOW - 2 * MINUTE) },
+  ], { turns: { 's-recovered': [noResponse, { kind: 'completed' }] } })
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.equal(host.prompts.length, 2)
+  assert.match(host.logs.info.join('\n'), /continued interrupted session s-recovered/)
+})
+
+test('a different failure is not retried', async () => {
+  const host = fakeHost([
+    { header: header('s-broken'), events: openTurn(NOW - 2 * MINUTE) },
+  ], { turns: { 's-broken': [{ kind: 'error', error: { message: 'unauthorized', code: 'AUTH' } }] } })
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.equal(host.prompts.length, 1)
+  assert.equal(host.logs.info.length, 0)
+})
+
+test('a continued turn that never reports an end is not retried', async () => {
+  const host = fakeHost([
+    { header: header('s-quiet'), events: openTurn(NOW - 2 * MINUTE) },
+  ], { silent: ['s-quiet'] })
+
+  await runContinue(host.ctx, options({ settleTimeoutMinutes: 0 }), NOW)
+
+  assert.equal(host.prompts.length, 1)
+  assert.match(host.logs.warn.join('\n'), /did not report a finished turn/)
+})
+
+test('a subagent delivery refusal is logged and not retried', async () => {
+  const host = fakeHost([
+    { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...request(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
+  ], { subagentFailing: ['s-child'] })
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.subagentPrompts, [])
+  assert.match(host.logs.warn.join('\n'), /could not continue session s-child/)
 })
 
 test('a session loaded for viewing is continued; its idle agent is not work in flight', async () => {
