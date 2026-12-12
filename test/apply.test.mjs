@@ -32,6 +32,8 @@ function fakeHost(entries, {
   turns = {},
   // Session ids whose continued turn never reports a finished turn.
   silent = [],
+  // Session ids whose turn end the test releases by hand (`host.finish`).
+  manual = [],
   subagentFailing = [],
 } = {}) {
   const prompts = []
@@ -46,7 +48,7 @@ function fakeHost(entries, {
   const sessionOf = (id) => ({ header: entries.find((entry) => entry.header.id === id).header, seq: 1 })
   const queued = new Map(Object.entries(turns).map(([id, reasons]) => [id, [...reasons]]))
   const settle = (id) => {
-    if (silent.includes(id)) return
+    if (silent.includes(id) || manual.includes(id)) return
     const queue = queued.get(id) ?? []
     const reason = queue.length > 0 ? queue.shift() : { kind: 'completed' }
     // The host publishes the committed turn end; deliver it after the prompt
@@ -109,7 +111,11 @@ function fakeHost(entries, {
       },
     },
   }
-  return { ctx, prompts, subagentPrompts, logs }
+  /** Publish one session's turn end by hand (paired with `manual`). */
+  const finish = (id, reason = { kind: 'completed' }) => {
+    emit('session/event', sessionOf(id), { type: 'turn/end', time: Date.now(), data: { turn: 2, reason } })
+  }
+  return { ctx, prompts, subagentPrompts, logs, finish }
 }
 
 const options = (overrides = {}) => normalizeConfig({ staggerMs: 0, maxSessions: 5, retryBackoffMs: 0, ...overrides })
@@ -269,6 +275,26 @@ test('a subagent delivery refusal is logged and not retried', async () => {
 
   assert.deepEqual(host.subagentPrompts, [])
   assert.match(host.logs.warn.join('\n'), /could not continue session s-child/)
+})
+
+test('one slow continue does not starve the rest of the scan', async () => {
+  // Regression: the scan used to await each continued turn before prompting the
+  // next session, so a long-running continue (session-f219f2a8 ran for minutes)
+  // made every later session miss its window (session-ab9cce6c was skipped and
+  // had moved on by the time the scan resumed).
+  const host = fakeHost([
+    { header: header('s-slow'), events: openTurn(NOW - 3 * MINUTE) },
+    { header: header('s-fast'), events: openTurn(NOW - 2 * MINUTE) },
+  ], { manual: ['s-slow', 's-fast'] })
+
+  const running = runContinue(host.ctx, options(), NOW)
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-slow', 's-fast'], 'every prompt goes out before any turn settles')
+
+  host.finish('s-fast')
+  host.finish('s-slow')
+  assert.deepEqual(await running, ['s-slow', 's-fast'])
 })
 
 test('a session loaded for viewing is continued; its idle agent is not work in flight', async () => {
