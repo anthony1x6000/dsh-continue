@@ -8,7 +8,9 @@
 # newest event is younger than `maxAgeMinutes`. A continue that produces no
 # response is retried up to `maxAttempts` (1 + 3 by default) with exponential
 # backoff; every other failure is logged, never retried. Interrupted subagent
-# children are continued through subagent delivery (`continueSubagents`).
+# children are restarted through subagent delivery (`continueSubagents`),
+# under their tree root (loaded idle when the boot has not loaded it);
+# one-shot children, which refuse cold resume, stay parked.
 #
 # A top-level session whose goal phase is still `active` is continued too,
 # regardless of the age window: activation is process-local and starts
