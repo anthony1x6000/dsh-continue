@@ -10,6 +10,7 @@ const NOW = 1_000_000_000
 
 const header = (id, extra = {}) => ({ id, cwd: '/repo', createdAt: NOW - 60 * MINUTE, isSeeded: false, ...extra })
 const request = (time) => [{ type: 'request/header', time, data: { provider: 'deepseek', model: 'deepseek-chat' } }]
+const descriptor = (time, mode = 'continuable') => [{ type: 'subagent/descriptor', time, data: { version: 3, mode, provider: 'spawn', label: 'child task' } }]
 const openTurn = (time) => [
   { type: 'turn/start', time, data: { turn: 1 } },
   { type: 'user/message', time, data: {} },
@@ -50,6 +51,7 @@ function fakeHost(entries, {
 } = {}) {
   const prompts = []
   const resumes = []
+  const resolves = []
   const subagentPrompts = []
   const logs = { info: [], warn: [] }
   const byId = new Map(entries.map((entry) => [entry.header.id, entry.events]))
@@ -103,6 +105,20 @@ function fakeHost(entries, {
         return {
           async prompt(request) {
             if (subagentFailing.includes(request.childSessionId)) throw new Error('subagent delivery refused')
+            // The real host cold-restores a child only under its live tree
+            // root ("subagent tree root is not live" otherwise). Mirror that
+            // here so a scan that prompts a child without first loading its
+            // root fails the way production would.
+            const byId = new Map(entries.map((entry) => [entry.header.id, entry.header]))
+            let cursor = byId.get(request.childSessionId)
+            const seen = new Set()
+            while (cursor?.parentSession !== undefined && byId.has(cursor.parentSession) && !seen.has(cursor.id)) {
+              seen.add(cursor.id)
+              cursor = byId.get(cursor.parentSession)
+            }
+            if (cursor !== undefined && cursor.id !== request.childSessionId && !loaded(cursor.id)) {
+              throw new Error('subagent tree root is not live')
+            }
             subagentPrompts.push(request)
             settle(request.childSessionId)
             return { messageId: `m-${request.childSessionId}` }
@@ -125,6 +141,14 @@ function fakeHost(entries, {
       }),
     },
     sessionController: {
+      // Load (or resume) a top-level session's agent without prompting it —
+      // the primitive a cold child restore needs for its tree root.
+      resolveAgent: async (id) => {
+        resolves.push(id)
+        if (!entries.some((entry) => entry.header.id === id)) return { error: new Error(`session "${id}" not found`) }
+        if (!live.includes(id)) live.push(id)
+        return { agent: { id, status: 'idle' } }
+      },
       // Real signature: the host session controller requires a cancellation
       // signal as its second argument and aborts the call through it.
       prompt: async (request, signal) => {
@@ -141,7 +165,7 @@ function fakeHost(entries, {
   const finish = (id, reason = { kind: 'completed' }) => {
     emit('session/event', sessionOf(id), { type: 'turn/end', time: Date.now(), data: { turn: 2, reason } })
   }
-  return { ctx, prompts, resumes, subagentPrompts, logs, finish }
+  return { ctx, prompts, resumes, resolves, subagentPrompts, logs, finish }
 }
 
 const options = (overrides = {}) => normalizeConfig({ staggerMs: 0, maxSessions: 5, retryBackoffMs: 0, ...overrides })
@@ -211,16 +235,81 @@ test('a subagent child killed mid-turn is continued through subagent delivery', 
   assert.ok(host.subagentPrompts[0].requestId.length > 0)
 })
 
-test('a subagent child of a session continued in the same boot is left to its parent', async () => {
+test('a subagent child of a session continued in the same boot is still restarted', async () => {
+  // Delegation is background-async: the tool returns as soon as the child
+  // starts, so the parent's "continue" turn has no dangling delegation to
+  // redo — it would have to spawn a duplicate child while the original sits
+  // dead. The scan therefore restarts the interrupted child itself, through
+  // subagent delivery, even when its parent was continued.
   const host = fakeHost([
     { header: header('s-parent'), events: openTurn(NOW - 3 * MINUTE) },
-    { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...request(NOW - 3 * MINUTE), ...openTurn(NOW - 3 * MINUTE)] },
+    { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...descriptor(NOW - 3 * MINUTE), ...request(NOW - 3 * MINUTE), ...openTurn(NOW - 3 * MINUTE)] },
   ])
 
   await runContinue(host.ctx, options(), NOW)
 
   assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-parent'])
-  assert.deepEqual(host.subagentPrompts, [], 'the parent redoes the delegation itself')
+  assert.deepEqual(host.subagentPrompts.map((prompt) => prompt.childSessionId), ['s-child'])
+  assert.deepEqual(host.resolves, [], 'the continued parent already loaded the root')
+})
+
+test('an interrupted child whose root was not continued gets its root loaded first', async () => {
+  // The parent finished its turn before the kill (the child ran in the
+  // background), so nothing continued the root — and the host refuses a cold
+  // child restore whose tree root is not live. The scan loads the root agent
+  // (without prompting it) before delivering to the child, once per root.
+  const host = fakeHost([
+    { header: header('s-root'), events: closedTurn(NOW - 3 * MINUTE) },
+    { header: header('s-child-a', { origin: 'subagent', delegationDepth: 1, parentSession: 's-root' }), events: [...descriptor(NOW - 3 * MINUTE), ...request(NOW - 3 * MINUTE), ...openTurn(NOW - 3 * MINUTE)] },
+    { header: header('s-child-b', { origin: 'subagent', delegationDepth: 1, parentSession: 's-root' }), events: [...descriptor(NOW - 2 * MINUTE), ...request(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
+  ])
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts, [], 'the root is loaded, never prompted')
+  assert.deepEqual(host.resolves, ['s-root'], 'one load per distinct root')
+  assert.deepEqual(host.subagentPrompts.map((prompt) => prompt.childSessionId), ['s-child-a', 's-child-b'])
+})
+
+test('a nested interrupted grandchild is restarted under its loaded root', async () => {
+  const host = fakeHost([
+    { header: header('s-root'), events: closedTurn(NOW - 3 * MINUTE) },
+    { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-root' }), events: [...descriptor(NOW - 3 * MINUTE), ...request(NOW - 3 * MINUTE), ...closedTurn(NOW - 3 * MINUTE)] },
+    { header: header('s-grandchild', { origin: 'subagent', delegationDepth: 2, parentSession: 's-child' }), events: [...descriptor(NOW - 3 * MINUTE), ...request(NOW - 3 * MINUTE), ...openTurn(NOW - 3 * MINUTE)] },
+  ])
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.resolves, ['s-root'])
+  assert.deepEqual(host.subagentPrompts.map((prompt) => prompt.childSessionId), ['s-grandchild'])
+})
+
+test('a one-shot subagent child is not prompted: the host cannot cold-resume it', async () => {
+  // Out-of-process backends and mirrored transcripts record a `one-shot`
+  // descriptor; the host's restore path refuses those by design, so the child
+  // belongs to its parent's next delegation, not to a doomed prompt. A
+  // continuable sibling is still restarted.
+  const host = fakeHost([
+    { header: header('s-oneshot', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...descriptor(NOW - 2 * MINUTE, 'one-shot'), ...request(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
+    { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...descriptor(NOW - 2 * MINUTE), ...request(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
+  ])
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.subagentPrompts.map((prompt) => prompt.childSessionId), ['s-child'])
+})
+
+test('a continuable child killed before its first request header is still restarted', async () => {
+  // The descriptor lands inside the initial turn, before the first model
+  // request; a kill between the two leaves no request/header behind. The
+  // mirrored-transcript guard must not park a child the host can restore.
+  const host = fakeHost([
+    { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...descriptor(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
+  ])
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.subagentPrompts.map((prompt) => prompt.childSessionId), ['s-child'])
 })
 
 test('a mirrored child transcript that never talked to a model is left alone', async () => {
