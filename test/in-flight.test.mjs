@@ -4,7 +4,7 @@
 // stopped, or one that failed on its own, is finished business.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { inFlightTurn, inProgressGoal, isFreshInFlight, isResumableHeader, isSubagentHeader } from '../lib/index.js'
+import { inFlightTurn, inProgressGoal, isFreshInFlight, isResumableHeader, subagentMode, isSubagentHeader } from '../lib/index.js'
 
 const at = (time) => ({ time })
 const turnStart = (time) => ({ type: 'turn/start', ...at(time), data: { turn: 1 } })
@@ -70,6 +70,20 @@ test('a subagent header is recognised even without its origin flag', () => {
   assert.equal(isSubagentHeader({ id: 'c2', cwd: '/repo', delegationDepth: 2 }), true)
   assert.equal(isSubagentHeader({ id: 'p1', cwd: '/repo' }), false)
   assert.equal(isSubagentHeader(undefined), false)
+})
+
+test('a subagent descriptor folds to its mode; the first descriptor wins', () => {
+  // The host cold-resumes only `continuable` children: a `one-shot` child
+  // (out-of-process backend, mirrored transcript) refuses restoration, so the
+  // scan must not waste a prompt on it. The first descriptor is authoritative,
+  // exactly like the host's fold.
+  const descriptor = (mode) => ({ type: 'subagent/descriptor', time: 1, data: { version: 3, mode, provider: 'spawn' } })
+  assert.equal(subagentMode([descriptor('continuable')]), 'continuable')
+  assert.equal(subagentMode([descriptor('one-shot')]), 'one-shot')
+  assert.equal(subagentMode([descriptor('one-shot'), descriptor('continuable')]), 'one-shot')
+  assert.equal(subagentMode([user(1)]), undefined)
+  assert.equal(subagentMode([{ type: 'subagent/descriptor', time: 1, data: { version: 3, provider: 'spawn' } }]), undefined)
+  assert.equal(subagentMode([]), undefined)
 })
 
 test('an active-phase goal is in progress; paused/blocked/complete are not', () => {

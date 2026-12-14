@@ -89,6 +89,9 @@ export declare function inProgressGoal(events: readonly { type?: string, time?: 
 /** Whether a session header belongs to a subagent child session. */
 export declare function isSubagentHeader(header: { origin?: string, delegationDepth?: number } | undefined | null): boolean
 
+/** Fold a subagent child's durable descriptor to its mode; the first descriptor wins. */
+export declare function subagentMode(events: readonly { type?: string, time?: number, data?: unknown }[]): 'one-shot' | 'continuable' | undefined
+
 /** Whether a session header names a thread this plugin may wake. */
 export declare function isResumableHeader(header: { cwd?: string, origin?: string, delegationDepth?: number } | undefined | null): boolean
 

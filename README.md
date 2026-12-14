@@ -9,7 +9,7 @@ ordinary prompt (default `continue`) to each session that was in flight, so the
 model picks its work back up instead of the thread sitting dead until you open
 it by hand.
 
-Subagent sessions are covered too: a child killed mid-delegation is woken
+Subagent sessions are covered too: a child killed mid-delegation is restarted
 through the host's subagent delivery, because the host owns those sessions and
 refuses an ordinary prompt for them. And a continue whose model answers with
 nothing is retried, so a thread that hit `The model failed to generate a
@@ -63,19 +63,42 @@ goals after a restart while still continuing interrupted turns.
 
 ## Subagent children
 
-A subagent session (`origin: subagent`, or `delegationDepth > 0`) is continued
-through `subagents.prompt(...)` — the child-session delivery path the host
-requires for them; `sessionController.prompt` answers `session/agent-busy` for
-those ids. At most `maxSubagentSessions` (default 3) children are woken per
-boot, after the top-level sessions. Two children are left alone on purpose:
+A subagent session (`origin: subagent`, or `delegationDepth > 0`) killed
+mid-turn is restarted through `subagents.prompt(...)` — the child-session
+delivery path the host requires for them; `sessionController.prompt` answers
+`session/agent-busy` for those ids. At most `maxSubagentSessions` (default 3)
+children are woken per boot, after the top-level sessions.
 
-- **a child whose parent was continued in the same boot** — the parent redoes
-  its own delegation, and waking the child in parallel would duplicate the work;
-- **a mirrored transcript with no model request of its own** — the Claude
-  driver mirrors its in-process subagents into child sessions, and prompting one
-  would start a fresh agent inside a transcript the driver owns.
+Delegation is background-async — the `subagent` tool returns as soon as the
+child starts — so a parent continued in the same boot does **not** redo its
+child's run: that continue turn has no dangling delegation to resume. The scan
+therefore restarts the interrupted child itself, even when its parent was
+continued, and re-reads the child's log first so a child a racing parent turn
+already resumed is left alone. Cold restore also runs under the child's live
+tree root, so when neither the parent loop nor an open browser has loaded the
+root, the scan loads it idle (`sessionController.resolveAgent`) — unprompted —
+once per root; the child's settlement notice wakes the root when it finishes.
+
+Two kinds of child are still left alone:
+
+- **one-shot children** — a durable `subagent/descriptor` with mode `one-shot`
+  (out-of-process backends, mirrored transcripts) refuses cold resume by host
+  design, so the child belongs to its parent's next delegation, not to a
+  prompt that would only fail;
+- **a mirrored transcript with no descriptor and no model request of its
+  own** — the Claude driver mirrors its in-process subagents into child
+  sessions, and prompting one would start a fresh agent inside a transcript
+  the driver owns. (A continuable child killed before its first request
+  header carries a descriptor, so this guard does not park it.)
 
 Set `continueSubagents: false` to park every child session.
+
+**Fixed in 0.3.1** — interrupted subagents were not restarted: the scan
+skipped every child whose parent it had continued (relying on a delegation
+redo that background-async delegation never performs), and it prompted
+children whose tree root was never loaded, which the host's cold restore
+refuses. Children are now restarted regardless of their parent, under a root
+the scan loads when needed.
 
 ## No-response retries
 
