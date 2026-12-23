@@ -23,6 +23,10 @@ const noResponseTurn = (time) => [
   { type: 'turn/start', time, data: { turn: 1 } },
   { type: 'turn/end', time, data: { turn: 1, reason: { kind: 'error', error: { message: 'The model failed to generate a response.', code: 'PI_AI_ERROR' } } } },
 ]
+const timeoutTurn = (time) => [
+  { type: 'turn/start', time, data: { turn: 1 } },
+  { type: 'turn/end', time, data: { turn: 1, reason: { kind: 'error', error: { message: 'Request timed out.: AggregateError (ETIMEDOUT)', code: 'TIMEOUT' } } } },
+]
 
 const goalChange = (time, phase = 'active', revision = 1) => ({
   type: 'goal/change', time,
@@ -221,6 +225,16 @@ test('a session whose last turn produced no response is continued', async () => 
   assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-empty'], 'a real failure stays parked')
 })
 
+test('a session whose last turn timed out is continued', async () => {
+  const host = fakeHost([
+    { header: header('s-timeout'), events: [...request(NOW - 2 * MINUTE), ...timeoutTurn(NOW - 2 * MINUTE)] },
+  ])
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-timeout'])
+})
+
 test('a subagent child killed mid-turn is continued through subagent delivery', async () => {
   const host = fakeHost([
     { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...request(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
@@ -357,6 +371,18 @@ test('the retries stop as soon as a continued turn produces an answer', async ()
 
   assert.equal(host.prompts.length, 2)
   assert.match(host.logs.info.join('\n'), /continued interrupted session s-recovered/)
+})
+
+test('a timed-out continue is retried', async () => {
+  const timeout = { kind: 'error', error: { message: 'Request timed out.: AggregateError (ETIMEDOUT)', code: 'TIMEOUT' } }
+  const host = fakeHost([
+    { header: header('s-timeout-retry'), events: openTurn(NOW - 2 * MINUTE) },
+  ], { turns: { 's-timeout-retry': [timeout, { kind: 'completed' }] } })
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.equal(host.prompts.length, 2)
+  assert.match(host.logs.info.join('\n'), /continued interrupted session s-timeout-retry/)
 })
 
 test('a different failure is not retried', async () => {
