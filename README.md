@@ -12,9 +12,10 @@ it by hand.
 Subagent sessions are covered too: a child killed mid-delegation is restarted
 through the host's subagent delivery, because the host owns those sessions and
 refuses an ordinary prompt for them. And a continue whose model answers with
-nothing is retried, so a thread that hit `The model failed to generate a
-response.` gets three more tries before the plugin gives up. Sessions with a
-goal still in progress are covered too — see [In-progress goals](#in-progress-goals).
+nothing or times out is retried, so a thread that hit `The model failed to
+generate a response.` or `Request timed out.: AggregateError (ETIMEDOUT)` gets
+three more tries before the plugin gives up. Sessions with a goal still in
+progress are covered too — see [In-progress goals](#in-progress-goals).
 
 ## What counts as interrupted
 
@@ -24,7 +25,7 @@ Read from the durable session log, never from process state:
 | --- | --- | --- |
 | never closed | process was killed | yes |
 | `aborted` + cause `disposed` | harness shut down mid-turn | yes |
-| `error` `PI_AI_ERROR` / `EMPTY_RESPONSE` | the model produced nothing (`The model failed to generate a response.`) | yes |
+| `error` `PI_AI_ERROR` / `EMPTY_RESPONSE` / `TIMEOUT` | the model produced nothing (`The model failed to generate a response.`) or the request timed out (`Request timed out.: AggregateError (ETIMEDOUT)`) | yes |
 | `aborted` + cause `user` | you pressed stop | no |
 | `error` (any other code) / `completed` / `max-tokens` | finished business | no |
 | last turn closed, goal phase `active` | goal in progress, disarmed by the restart | yes (re-arm) |
@@ -102,8 +103,9 @@ the scan loads when needed.
 
 ## No-response retries
 
-A continued turn that ends with `PI_AI_ERROR` / `EMPTY_RESPONSE` (or the text
-`The model failed to generate a response.`) produced nothing, so the thread is
+A continued turn that ends with `PI_AI_ERROR` / `EMPTY_RESPONSE` / `TIMEOUT`
+(or the text `The model failed to generate a response.` / `Request timed out.:
+AggregateError (ETIMEDOUT)`) produced nothing or timed out, so the thread is
 still waiting: the plugin sends `continue` again, with exponential backoff and
 jitter (`retryBackoffMs`, capped at 30s), up to `maxAttempts` (default 4 — one
 try plus three retries) and then logs the give-up and moves on.
