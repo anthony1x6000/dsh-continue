@@ -44,6 +44,15 @@ test('a turn the model failed to answer is in flight again', () => {
   assert.equal(inFlightTurn(failed({ message: 'The model said no', code: 'SERVER' })), undefined)
 })
 
+test('a turn whose model request timed out is in flight again', () => {
+  // Real DSH shape: the provider request timed out and the turn ended with
+  // code TIMEOUT and "Request timed out.: AggregateError (ETIMEDOUT)".
+  const failed = (error) => [turnStart(1), turnEnd(2, { kind: 'error', error })]
+  const message = 'Request timed out.: AggregateError (ETIMEDOUT)'
+  assert.deepEqual(inFlightTurn(failed({ message, code: 'TIMEOUT' })), { kind: 'no-response' })
+  assert.deepEqual(inFlightTurn(failed({ message })), { kind: 'no-response' })
+})
+
 test('a finished turn stays finished even when later log-only events land', () => {
   const events = [turnStart(1), turnEnd(2, { kind: 'completed' }), { type: 'goal/change', ...at(3), data: {} }]
   assert.equal(inFlightTurn(events), undefined)

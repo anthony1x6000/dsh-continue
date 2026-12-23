@@ -14,9 +14,9 @@ export interface ContinueOptions {
   staggerMs: number
   /** Delay after boot before the scan starts, in milliseconds. */
   startupDelayMs: number
-  /** Total attempts per session when the model produces no response (1 + retries). */
+  /** Total attempts per session when the model produces no response or times out (1 + retries). */
   maxAttempts: number
-  /** Base delay of the exponential backoff between no-response retries. */
+  /** Base delay of the exponential backoff between no-response/timeout retries. */
   retryBackoffMs: number
   /** How long to wait for the continued turn to report its end; 0 returns at once. */
   settleTimeoutMs: number
@@ -62,7 +62,7 @@ export declare const inject: readonly string[]
 /** Normalize profile config into {@link ContinueOptions}. */
 export declare function normalizeConfig(config?: ContinueConfig): ContinueOptions
 
-/** Whether a turn-end reason means the model produced no response at all. */
+/** Whether a turn-end reason means the model produced no response or its request timed out. */
 export declare function isNoResponseFailure(reason: TurnEndReason | undefined): boolean
 
 /** Classify the last turn of a session log. */
@@ -95,7 +95,7 @@ export declare function subagentMode(events: readonly { type?: string, time?: nu
 /** Whether a session header names a thread this plugin may wake. */
 export declare function isResumableHeader(header: { cwd?: string, origin?: string, delegationDepth?: number } | undefined | null): boolean
 
-/** Delay before retrying a no-response attempt: exponential, jittered, capped. */
+/** Delay before retrying a no-response/timeout attempt: exponential, jittered, capped. */
 export declare function retryDelay(baseMs: number, attempt: number): number
 
 /** Scan stored sessions once and continue the interrupted ones. */
