@@ -235,6 +235,20 @@ test('a session whose last turn timed out is continued', async () => {
   assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-timeout'])
 })
 
+test('a session whose last turn ended terminated is continued', async () => {
+  const terminatedTurn = [
+    { type: 'turn/start', time: NOW - 2 * MINUTE, data: { turn: 1 } },
+    { type: 'turn/end', time: NOW - 2 * MINUTE, data: { turn: 1, reason: { kind: 'error', error: { message: 'terminated', code: 'UNKNOWN' } } } },
+  ]
+  const host = fakeHost([
+    { header: header('s-terminated'), events: [...request(NOW - 2 * MINUTE), ...terminatedTurn] },
+  ])
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-terminated'])
+})
+
 test('a subagent child killed mid-turn is continued through subagent delivery', async () => {
   const host = fakeHost([
     { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...request(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
