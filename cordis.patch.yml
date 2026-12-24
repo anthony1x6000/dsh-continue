@@ -22,6 +22,9 @@
 # A live rate-limit turn (`429: {"type":"rate_limit_error",...}`) is continued
 # automatically after 5 seconds, then 10, then 15, ... up to
 # `rateLimitMaxAttempts` retries (linear steps of `rateLimitBackoffMs`).
+#
+# Applying the plugin also provides the `continueRecovery` service so
+# companion plugins can register policies that defer or drop candidates.
 - insert:
     - id: continue-inflight
       name: 'dsh-continue'

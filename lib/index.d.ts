@@ -60,6 +60,42 @@ export interface TurnEndReason {
 /** Why a turn counts as interrupted. */
 export type InFlightTurn = { kind: 'open' } | { kind: 'shutdown' } | { kind: 'no-response' }
 
+/** The last provider/model route recorded in a session log. */
+export interface SessionRoute {
+  provider: string
+  model: string
+}
+
+/** One session the scan and its policies may recover. */
+export interface RecoveryCandidate {
+  id: string
+  header: unknown
+  events: readonly { type?: string, time?: number, data?: unknown }[]
+  turn: InFlightTurn | undefined
+  /** Whether the turn is inside the configured `maxAgeMinutes` window. */
+  fresh: boolean
+  goal: InProgressGoal | undefined
+  subagent: boolean
+  mode: 'one-shot' | 'continuable' | undefined
+  route: SessionRoute | undefined
+}
+
+/** What a recovery policy tells the engine to do with one candidate. */
+export type RecoveryPolicyAction = 'resume' | 'defer' | 'drop' | undefined
+
+/**
+ * Reusable recovery engine exposed as the `continueRecovery` service.
+ * Policies combine conservatively: drop wins over defer, which wins over resume.
+ */
+export interface RecoveryService {
+  /** Register a policy under a unique id; returns a disposer that drops sessions held only by it. */
+  registerPolicy(id: string, decide: (candidate: RecoveryCandidate) => RecoveryPolicyAction): () => void
+  /** Re-read deferred sessions and resume those no policy defers anymore. */
+  processPending(): Promise<void>
+  /** Number of deferred sessions, optionally only those held by one policy id. */
+  pendingCount(policyId?: string): number
+}
+
 /** Cordis plugin name. */
 export declare const name: 'continue-inflight'
 /** Required host services. */
@@ -104,11 +140,27 @@ export declare function subagentMode(events: readonly { type?: string, time?: nu
 /** Whether a session header names a thread this plugin may wake. */
 export declare function isResumableHeader(header: { cwd?: string, origin?: string, delegationDepth?: number } | undefined | null): boolean
 
+/** Fold the last provider/model route recorded in a session log. */
+export declare function routeFromEvents(
+  events: readonly { type?: string, time?: number, data?: unknown }[],
+): SessionRoute | undefined
+
 /** Delay before retrying a no-response/timeout attempt: exponential, jittered, capped. */
 export declare function retryDelay(baseMs: number, attempt: number): number
 
 /** Delay before one rate-limit retry: linear (5s, 10s, 15s, ... for base 5000). */
 export declare function rateLimitDelay(baseMs: number, retry: number): number
+
+/** Recovery engine shared by `runContinue`, `apply`, and companion policy plugins. */
+export declare class RecoveryManager {
+  constructor(deps: { ctx: unknown, options: ContinueOptions, now?: number | (() => number), live?: unknown })
+  registerPolicy(id: string, decide: (candidate: RecoveryCandidate) => RecoveryPolicyAction): () => void
+  pendingCount(policyId?: string): number
+  activeCount(): number
+  processPending(): Promise<void>
+  runOnce(now?: number): Promise<string[]>
+  dispose(): void
+}
 
 /** Scan stored sessions once and continue the interrupted ones. */
 export declare function runContinue(
@@ -117,5 +169,5 @@ export declare function runContinue(
   now?: number,
 ): Promise<string[]>
 
-/** Cordis plugin entry point. */
+/** Cordis plugin entry point; provides the `continueRecovery` service. */
 export declare function apply(ctx: unknown, config?: ContinueConfig): () => void

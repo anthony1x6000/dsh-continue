@@ -3,7 +3,7 @@
 // the provider is down.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { apply, inject, normalizeConfig, rateLimitDelay, runContinue } from '../lib/index.js'
+import { apply, inject, normalizeConfig, rateLimitDelay, RecoveryManager, runContinue } from '../lib/index.js'
 
 const MINUTE = 60_000
 const NOW = 1_000_000_000
@@ -71,6 +71,7 @@ function fakeHost(entries, {
   const resolves = []
   const subagentPrompts = []
   const logs = { info: [], warn: [] }
+  const provided = new Map()
   const waiters = new Set()
   const notify = () => {
     for (const waiter of [...waiters]) {
@@ -122,6 +123,10 @@ function fakeHost(entries, {
       listeners.set(event, set)
       set.add(handler)
       return () => set.delete(handler)
+    },
+    provide(name, value) {
+      provided.set(name, value)
+      return value
     },
     get(name) {
       // Optional via ctx.get: the scan must work when no goals service exists,
@@ -207,7 +212,7 @@ function fakeHost(entries, {
   const waitForInfo = (pattern) => waitFor(() => logs.info.some((line) => pattern.test(line)))
   const waitForWarn = (pattern) => waitFor(() => logs.warn.some((line) => pattern.test(line)))
   return {
-    ctx, prompts, resumes, resolves, subagentPrompts, logs, finish,
+    ctx, prompts, resumes, resolves, subagentPrompts, logs, provided, finish,
     waitForPrompts, waitForSubagentPrompts, waitForInfo, waitForWarn,
   }
 }
@@ -742,4 +747,117 @@ test('a failed goal resume is logged once and does not stop the scan', async () 
 
   assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-goal', 's-open'])
   assert.ok(host.logs.warn.some((line) => line.includes('s-goal') && line.includes('goal')))
+})
+
+test('apply provides continueRecovery and a policy can defer and later resume a held session', async () => {
+  const host = fakeHost([{ header: header('s-held'), events: openTurn(Date.now() - 2 * MINUTE) }])
+  const dispose = apply(host.ctx, { startupDelayMs: 1, staggerMs: 0, retryBackoffMs: 0 })
+  const recovery = host.provided.get('continueRecovery')
+  assert.ok(recovery)
+  let allow = false
+  let seen
+  const decided = new Promise((resolve) => { seen = resolve })
+  const unregister = recovery.registerPolicy('hold-test', (candidate) => {
+    seen(candidate)
+    return allow ? 'resume' : 'defer'
+  })
+  const candidate = await decided
+  assert.equal(candidate.id, 's-held')
+  assert.equal(recovery.pendingCount('hold-test'), 1)
+  assert.equal(host.prompts.length, 0)
+
+  allow = true
+  await recovery.processPending()
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-held'])
+  assert.equal(recovery.pendingCount(), 0)
+  unregister()
+  dispose()
+})
+
+test('apply still provides continueRecovery when its own scan is disabled', () => {
+  const host = fakeHost([{ header: header('s-open'), events: openTurn(Date.now() - 2 * MINUTE) }])
+  let listed = 0
+  host.ctx.sessionQuery.listSessions = async () => {
+    listed += 1
+    return []
+  }
+  const dispose = apply(host.ctx, { enabled: false })
+  assert.ok(host.provided.get('continueRecovery'))
+  assert.equal(listed, 0)
+  dispose()
+})
+
+test('a recovery policy can defer a stale in-flight session that the default age window skips', async () => {
+  const host = fakeHost([{ header: header('s-old'), events: openTurn(NOW - 3 * 60 * MINUTE) }])
+  const manager = new RecoveryManager({ ctx: host.ctx, options: options(), now: () => NOW })
+  let allow = false
+  manager.registerPolicy('hold', (candidate) => {
+    assert.equal(candidate.fresh, false)
+    return allow ? 'resume' : 'defer'
+  })
+
+  assert.deepEqual(await manager.runOnce(NOW), [])
+  assert.equal(manager.pendingCount('hold'), 1)
+  assert.equal(host.prompts.length, 0)
+
+  allow = true
+  await manager.processPending()
+  assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-old'])
+  manager.dispose()
+})
+
+test('policies combine drop over defer over resume, and unregistering drops held sessions', async () => {
+  const host = fakeHost([
+    { header: header('s-one'), events: openTurn(NOW - 2 * MINUTE) },
+    { header: header('s-two'), events: openTurn(NOW - 3 * MINUTE) },
+  ])
+  const manager = new RecoveryManager({ ctx: host.ctx, options: options(), now: () => NOW })
+  const modes = { 's-one': 'defer', 's-two': 'defer' }
+  manager.registerPolicy('resume-policy', () => 'resume')
+  const unregister = manager.registerPolicy('mode-policy', (candidate) => modes[candidate.id])
+  manager.registerPolicy('bad-policy', () => 'nonsense')
+
+  assert.deepEqual(await manager.runOnce(NOW), [])
+  assert.equal(manager.pendingCount('mode-policy'), 2)
+  assert.match(host.logs.warn.join('\n'), /recovery policy bad-policy returned nonsense/)
+
+  modes['s-one'] = 'drop'
+  await manager.processPending()
+  assert.equal(manager.pendingCount('mode-policy'), 1)
+  assert.equal(host.prompts.length, 0)
+
+  unregister()
+  assert.equal(manager.pendingCount(), 0)
+  assert.equal(host.prompts.length, 0)
+  manager.dispose()
+})
+
+test('a policy is re-evaluated before a retry and can requeue the session', async () => {
+  const noResponse = { kind: 'error', error: { message: 'The model failed to generate a response.', code: 'PI_AI_ERROR' } }
+  const host = fakeHost([
+    { header: header('s-retry'), events: openTurn(NOW - 2 * MINUTE) },
+  ], { turns: { 's-retry': [noResponse, { kind: 'completed' }] } })
+  const manager = new RecoveryManager({ ctx: host.ctx, options: options({ maxAttempts: 3 }), now: () => NOW })
+  let calls = 0
+  let allow = false
+  let reachedRetry
+  const retryDeferred = new Promise((resolve) => { reachedRetry = resolve })
+  manager.registerPolicy('retry-policy', () => {
+    calls += 1
+    if (calls === 1) return 'resume'
+    reachedRetry()
+    return allow ? 'resume' : 'defer'
+  })
+
+  const run = manager.runOnce(NOW)
+  await retryDeferred
+  assert.deepEqual(await run, [])
+  assert.equal(host.prompts.length, 1)
+  assert.equal(manager.pendingCount('retry-policy'), 1)
+
+  allow = true
+  await manager.processPending()
+  assert.equal(host.prompts.length, 2)
+  assert.equal(manager.pendingCount(), 0)
+  manager.dispose()
 })
