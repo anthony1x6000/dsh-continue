@@ -4,7 +4,10 @@
 // stopped, or one that failed on its own, is finished business.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { inFlightTurn, inProgressGoal, isFreshInFlight, isResumableHeader, subagentMode, isSubagentHeader } from '../lib/index.js'
+import {
+  inFlightTurn, inProgressGoal, isFreshInFlight, isRateLimitFailure, isResumableHeader,
+  rateLimitDelay, subagentMode, isSubagentHeader,
+} from '../lib/index.js'
 
 const at = (time) => ({ time })
 const turnStart = (time) => ({ type: 'turn/start', ...at(time), data: { turn: 1 } })
@@ -65,6 +68,32 @@ test('a turn whose model request timed out is in flight again', () => {
   const message = 'Request timed out.: AggregateError (ETIMEDOUT)'
   assert.deepEqual(inFlightTurn(failed({ message, code: 'TIMEOUT' })), { kind: 'no-response' })
   assert.deepEqual(inFlightTurn(failed({ message })), { kind: 'no-response' })
+})
+
+test('a rate-limited turn is in flight again', () => {
+  // Real DSH shape: "This turn failed" over
+  // `429: {"type":"rate_limit_error","message":"Rate limit exceeded. Please try again later."}`.
+  const failed = (error) => [turnStart(1), turnEnd(2, { kind: 'error', error })]
+  const real = {
+    message: '429: {"type":"rate_limit_error","message":"Rate limit exceeded. Please try again later."}',
+    code: 'RATE_LIMIT',
+    status: 429,
+    providerRetryAfterMs: 36000,
+  }
+  assert.deepEqual(inFlightTurn(failed(real)), { kind: 'no-response' })
+  assert.equal(isRateLimitFailure({ kind: 'error', error: real }), true)
+  assert.equal(isRateLimitFailure({ kind: 'error', error: { message: 'rate_limit_error: Rate limit exceeded.' } }), true)
+  assert.equal(isRateLimitFailure({ kind: 'error', error: { message: 'unauthorized', code: 'AUTH', status: 401 } }), false)
+  assert.equal(isRateLimitFailure({ kind: 'completed' }), false)
+  assert.equal(isRateLimitFailure(undefined), false)
+})
+
+test('rate-limit retries follow a linear 5s, 10s, 15s, ... schedule', () => {
+  assert.equal(rateLimitDelay(5000, 1), 5000)
+  assert.equal(rateLimitDelay(5000, 2), 10000)
+  assert.equal(rateLimitDelay(5000, 3), 15000)
+  assert.equal(rateLimitDelay(5000, 5), 25000)
+  assert.equal(rateLimitDelay(0, 2), 0)
 })
 
 test('a finished turn stays finished even when later log-only events land', () => {
