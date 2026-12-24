@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   inFlightTurn, inProgressGoal, isFreshInFlight, isRateLimitFailure, isResumableHeader,
-  rateLimitDelay, subagentMode, isSubagentHeader,
+  rateLimitDelay, routeFromEvents, subagentMode, isSubagentHeader,
 } from '../lib/index.js'
 
 const at = (time) => ({ time })
@@ -165,4 +165,17 @@ test('an active-phase goal is in progress; paused/blocked/complete are not', () 
   assert.equal(inProgressGoal([{ type: 'goal/change', time: 1, data: {} }]), undefined)
   assert.equal(inProgressGoal([user(1)]), undefined)
   assert.equal(inProgressGoal([]), undefined)
+})
+
+test('the last provider/model route is folded across header, context, and selection events', () => {
+  const route = (event) => ({ ...event, time: 1 })
+  assert.deepEqual(routeFromEvents([
+    route({ type: 'request/header', data: { header: { config: { provider: 'p', model: 'm' } } } }),
+  ]), { provider: 'p', model: 'm' })
+  assert.equal(routeFromEvents([route({ type: 'turn/start' })]), undefined)
+  assert.deepEqual(routeFromEvents([
+    route({ type: 'request/header', data: { header: { config: { provider: 'p', model: 'm' } } } }),
+    route({ type: 'request/context', data: { provider: 'q', model: 'n' } }),
+    route({ type: 'model/selection', data: { provider: 'r', model: 's' } }),
+  ]), { provider: 'r', model: 's' })
 })

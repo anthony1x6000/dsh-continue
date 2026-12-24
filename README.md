@@ -66,6 +66,28 @@ goals after a restart while still continuing interrupted turns.
 
 **Added in 0.3.0** — in-progress goal continuation (above).
 
+## Recovery service for companion plugins
+
+`apply()` provides the Cordis service `continueRecovery` so companion plugins
+such as `dsh-peak-hours` can reuse this scan instead of carrying a copied
+scanner. The service is provided even when this plugin's own scan is disabled,
+but no recovery happens while `enabled: false`.
+
+- `registerPolicy(id, decide)` registers a callback that receives each
+  candidate (`id`, `header`, `events`, `turn`, `fresh`, `goal`, `subagent`,
+  `mode`, and the last `route`). It returns `'resume'`, `'defer'`, `'drop'`, or
+  `undefined` to leave the candidate to the default scan. Policies combine
+  conservatively: drop wins over defer, which wins over resume. A `resume` or
+  `defer` also claims a candidate outside `maxAgeMinutes`; deferred sessions do
+  not consume `maxSessions`/`maxSubagentSessions` and wait until a policy asks
+  for them again.
+- `processPending()` re-reads deferred sessions and resumes those no policy
+  defers anymore. `pendingCount(policyId?)` reports how many sessions are held,
+  overall or for one policy.
+- Policies are evaluated again on every queued-session wake and before each
+  retry, so a retry can be deferred back to the queue or dropped.
+  Unregistering a policy drops sessions held only by that policy.
+
 ## Subagent children
 
 A subagent session (`origin: subagent`, or `delegationDepth > 0`) killed
@@ -211,6 +233,9 @@ Set `enabled: false` (or remove the row) to park every thread instead.
   configured `maxActiveSubagents` capacity.
 - A thread killed during a tool call gets synthetic recovery results from the
   harness first; the `continue` turn then decides what to redo.
+
+**Added in 0.5.0** — reusable `continueRecovery` policy service (`registerPolicy`,
+`processPending`, `pendingCount`) for companion recovery plugins.
 
 ## Tests
 
