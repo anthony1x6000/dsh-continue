@@ -62,7 +62,7 @@ export declare const inject: readonly string[]
 /** Normalize profile config into {@link ContinueOptions}. */
 export declare function normalizeConfig(config?: ContinueConfig): ContinueOptions
 
-/** Whether a turn-end reason means the model produced no response or its request timed out. */
+/** Whether a turn-end reason means the model produced no response, timed out, or hit a transient drop. */
 export declare function isNoResponseFailure(reason: TurnEndReason | undefined): boolean
 
 /** Classify the last turn of a session log. */
