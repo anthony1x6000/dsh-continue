@@ -385,6 +385,30 @@ test('a timed-out continue is retried', async () => {
   assert.match(host.logs.info.join('\n'), /continued interrupted session s-timeout-retry/)
 })
 
+test('a transient transport failure is retried up to recovery', async () => {
+  const dropped = { kind: 'error', error: { message: 'upstream dropped', code: 'TRANSPORT' } }
+  const host = fakeHost([
+    { header: header('s-dropped'), events: [{ type: 'turn/start', time: NOW - 2 * MINUTE, data: { turn: 1 } }, { type: 'turn/end', time: NOW - 2 * MINUTE, data: { turn: 1, reason: dropped } }] },
+  ], { turns: { 's-dropped': [dropped, { kind: 'completed' }] } })
+
+  const continued = await runContinue(host.ctx, options(), NOW)
+
+  assert.equal(host.prompts.length, 2)
+  assert.deepEqual(continued, ['s-dropped'])
+  assert.match(host.logs.info.join('\n'), /continued interrupted session s-dropped/)
+})
+
+test('an in-flight session skipped for age window logs the reason', async () => {
+  const host = fakeHost([
+    { header: header('s-stale'), events: openTurn(NOW - 3 * 60 * MINUTE) },
+  ])
+
+  await runContinue(host.ctx, options(), NOW)
+
+  assert.deepEqual(host.prompts, [])
+  assert.ok(host.logs.info.some((line) => line.includes('s-stale') && /age|maxAge/i.test(line)))
+})
+
 test('a different failure is not retried', async () => {
   const host = fakeHost([
     { header: header('s-broken'), events: openTurn(NOW - 2 * MINUTE) },

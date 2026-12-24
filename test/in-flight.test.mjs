@@ -15,9 +15,11 @@ test('an open turn is in flight (the process was killed)', () => {
   assert.deepEqual(inFlightTurn([turnStart(1), user(2)]), { kind: 'open' })
 })
 
-test('a turn closed by harness disposal is in flight (graceful restart)', () => {
+test('a turn closed by harness disposal or interruption is in flight (graceful restart)', () => {
   const events = [turnStart(1), user(2), turnEnd(3, { kind: 'aborted', reason: { kind: 'disposed' } })]
   assert.deepEqual(inFlightTurn(events), { kind: 'shutdown' })
+  const interrupted = [turnStart(1), user(2), turnEnd(3, { kind: 'aborted', reason: { kind: 'interrupted' } })]
+  assert.deepEqual(inFlightTurn(interrupted), { kind: 'shutdown' })
 })
 
 test('a turn the human stopped is not in flight', () => {
@@ -40,6 +42,15 @@ test('a turn the model failed to answer is in flight again', () => {
   assert.deepEqual(inFlightTurn(failed({ message: 'The model failed to generate a response.', code: 'PI_AI_ERROR' })), { kind: 'no-response' })
   assert.deepEqual(inFlightTurn(failed({ message: 'empty completion', code: 'EMPTY_RESPONSE' })), { kind: 'no-response' })
   assert.deepEqual(inFlightTurn([turnStart(1), turnEnd(2, { kind: 'error', error: { message: 'The model failed to generate a response.' } })]), { kind: 'no-response' })
+  assert.deepEqual(inFlightTurn(failed({ message: 'Request timed out.: AggregateError (ETIMEDOUT)' })), { kind: 'no-response' })
+  assert.deepEqual(inFlightTurn(failed({ message: 'timed out', code: 'ETIMEDOUT' })), { kind: 'no-response' })
+  assert.deepEqual(inFlightTurn(failed({ message: 'gateway timeout', code: 'TIMEOUT' })), { kind: 'no-response' })
+  assert.deepEqual(inFlightTurn(failed({ message: 'reset by peer', code: 'ECONNRESET' })), { kind: 'no-response' })
+  assert.deepEqual(inFlightTurn(failed({ message: 'dns temporary failure', code: 'EAI_AGAIN' })), { kind: 'no-response' })
+  assert.deepEqual(inFlightTurn(failed({ message: 'upstream dropped', code: 'TRANSPORT' })), { kind: 'no-response' })
+  assert.deepEqual(inFlightTurn(failed({ message: 'headers timeout', code: 'UND_ERR_HEADERS_TIMEOUT' })), { kind: 'no-response' })
+  assert.deepEqual(inFlightTurn(failed({ message: 'fetch failed' })), { kind: 'no-response' })
+  assert.deepEqual(inFlightTurn(failed({ message: 'socket hang up' })), { kind: 'no-response' })
   assert.equal(inFlightTurn(failed({ message: 'context window exceeded', code: 'CONTEXT' })), undefined)
   assert.equal(inFlightTurn(failed({ message: 'The model said no', code: 'SERVER' })), undefined)
 })
