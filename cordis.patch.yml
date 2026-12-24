@@ -5,8 +5,9 @@
 # Detection is durable, not process state: a session counts when its last turn
 # never closed (SIGKILL/crash), closed as aborted with cause `disposed` (graceful
 # restart), or ended because the model produced no response at all or the model
-# request timed out, and its newest event is younger than `maxAgeMinutes`. A
-# continue that produces no response or times out is retried up to `maxAttempts`
+# request timed out or was terminated mid-stream, and its newest event is
+# younger than `maxAgeMinutes`. A continue that produces no response, times out,
+# or is terminated mid-stream is retried up to `maxAttempts`
 # (1 + 3 by default) with exponential backoff; every other failure is logged,
 # never retried. Interrupted subagent
 # children are restarted through subagent delivery (`continueSubagents`),

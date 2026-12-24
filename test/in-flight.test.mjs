@@ -51,6 +51,9 @@ test('a turn the model failed to answer is in flight again', () => {
   assert.deepEqual(inFlightTurn(failed({ message: 'headers timeout', code: 'UND_ERR_HEADERS_TIMEOUT' })), { kind: 'no-response' })
   assert.deepEqual(inFlightTurn(failed({ message: 'fetch failed' })), { kind: 'no-response' })
   assert.deepEqual(inFlightTurn(failed({ message: 'socket hang up' })), { kind: 'no-response' })
+  // Real DSH shape from session-5f660027: a dropped model stream ends the turn
+  // with `message: "terminated", code: "UNKNOWN"` (rendered as "This turn failed").
+  assert.deepEqual(inFlightTurn(failed({ message: 'terminated', code: 'UNKNOWN' })), { kind: 'no-response' })
   assert.equal(inFlightTurn(failed({ message: 'context window exceeded', code: 'CONTEXT' })), undefined)
   assert.equal(inFlightTurn(failed({ message: 'The model said no', code: 'SERVER' })), undefined)
 })
