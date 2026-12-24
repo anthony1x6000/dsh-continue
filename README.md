@@ -24,8 +24,8 @@ Read from the durable session log, never from process state:
 | Last turn | Meaning | Continued |
 | --- | --- | --- |
 | never closed | process was killed | yes |
-| `aborted` + cause `disposed` | harness shut down mid-turn | yes |
-| `error` `PI_AI_ERROR` / `EMPTY_RESPONSE` / `TIMEOUT` | the model produced nothing (`The model failed to generate a response.`) or the request timed out (`Request timed out.: AggregateError (ETIMEDOUT)`) | yes |
+| `aborted` + cause `disposed` / `interrupted` | harness shut down or interrupted mid-turn | yes |
+| `error` `PI_AI_ERROR` / `EMPTY_RESPONSE` / transient timeout or transport (`ETIMEDOUT`, `TIMEOUT`, `ECONNRESET`, `EAI_AGAIN`, `UND_ERR_*_TIMEOUT`, `TRANSPORT`, `fetch failed`, `socket hang up`) | the model produced nothing, timed out (`Request timed out.: AggregateError (ETIMEDOUT)`), or dropped before finishing | yes |
 | `aborted` + cause `user` | you pressed stop | no |
 | `error` (any other code) / `completed` / `max-tokens` | finished business | no |
 | last turn closed, goal phase `active` | goal in progress, disarmed by the restart | yes (re-arm) |
