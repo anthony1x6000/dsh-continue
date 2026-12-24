@@ -14,8 +14,11 @@ through the host's subagent delivery, because the host owns those sessions and
 refuses an ordinary prompt for them. And a continue whose model answers with
 nothing or times out is retried, so a thread that hit `The model failed to
 generate a response.` or `Request timed out.: AggregateError (ETIMEDOUT)` gets
-three more tries before the plugin gives up. Sessions with a goal still in
-progress are covered too — see [In-progress goals](#in-progress-goals).
+three more tries before the plugin gives up. A live turn that hits a provider
+rate limit (`429: {"type":"rate_limit_error","message":"Rate limit exceeded.
+Please try again later."}`) is continued automatically after 5 seconds, then
+10, then 15, and so on. Sessions with a goal still in progress are covered too
+— see [In-progress goals](#in-progress-goals).
 
 ## What counts as interrupted
 
@@ -26,6 +29,7 @@ Read from the durable session log, never from process state:
 | never closed | process was killed | yes |
 | `aborted` + cause `disposed` / `interrupted` | harness shut down or interrupted mid-turn | yes |
 | `error` `PI_AI_ERROR` / `EMPTY_RESPONSE` / transient timeout or transport (`ETIMEDOUT`, `TIMEOUT`, `ECONNRESET`, `EAI_AGAIN`, `UND_ERR_*_TIMEOUT`, `TRANSPORT`, `fetch failed`, `socket hang up`, `terminated` with `UNKNOWN`) | the model produced nothing, timed out (`Request timed out.: AggregateError (ETIMEDOUT)`), or dropped before finishing | yes |
+| `error` `RATE_LIMIT` / status 429 / message contains `rate_limit_error` | the provider rate-limited the request | yes |
 | `aborted` + cause `user` | you pressed stop | no |
 | `error` (any other code) / `completed` / `max-tokens` | finished business | no |
 | last turn closed, goal phase `active` | goal in progress, disarmed by the restart | yes (re-arm) |
@@ -112,6 +116,24 @@ again, with exponential backoff and jitter (`retryBackoffMs`, capped at 30s),
 up to `maxAttempts` (default 4 — one try plus three retries) and then logs the
 give-up and moves on.
 
+## Rate-limit auto-continue
+
+A turn that ends over `429: {"type":"rate_limit_error","message":"Rate limit
+exceeded. Please try again later."}` (code `RATE_LIMIT`, status 429) is a
+waiting thread, not finished business. The plugin watches `session/event`
+live and continues such a session automatically: the first retry 5 seconds
+after the hit, then 10, then 15, then 20, ... seconds — linear steps of
+`rateLimitBackoffMs` (default `5000`) — until a turn succeeds or
+`rateLimitMaxAttempts` retries (default 12) have failed, when it logs the
+give-up. The boot scan covers a rate-limited session from before a restart
+too, and a rate-limit hit during a boot-continue retry uses the same linear
+schedule. Before each retry it re-reads the durable log: a session whose turn
+already moved on (you typed, pressed stop, or it completed) is not prompted
+again. Manual turns and the plugin's own `turn/start` do not queue a second
+continue.
+
+**Added in 0.4.0** — live rate-limit auto-continue (above).
+
 Every other failure — auth, context overflow, a provider error after DSH's own
 retries — stops immediately: a boot loop must not hammer a broken route. The
 verdict comes from the session's own `turn/end` event, observed for
@@ -168,6 +190,8 @@ Every field is optional; the patch below is the default installed by
         startupDelayMs: 5000       # wait for the server to settle after boot
         maxAttempts: 4             # 1 try + 3 retries when no response arrives
         retryBackoffMs: 1000       # base of the exponential retry backoff
+        rateLimitBackoffMs: 5000   # linear rate-limit retry steps: 5s, 10s, 15s, ...
+        rateLimitMaxAttempts: 12   # rate-limit retries before giving up
         settleTimeoutMinutes: 30   # how long to wait for the turn end verdict
         continueSubagents: true    # wake interrupted subagent children too
         continueGoals: true        # re-arm goals whose phase is still 'active'
