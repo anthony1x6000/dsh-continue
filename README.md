@@ -25,7 +25,7 @@ Read from the durable session log, never from process state:
 | --- | --- | --- |
 | never closed | process was killed | yes |
 | `aborted` + cause `disposed` / `interrupted` | harness shut down or interrupted mid-turn | yes |
-| `error` `PI_AI_ERROR` / `EMPTY_RESPONSE` / transient timeout or transport (`ETIMEDOUT`, `TIMEOUT`, `ECONNRESET`, `EAI_AGAIN`, `UND_ERR_*_TIMEOUT`, `TRANSPORT`, `fetch failed`, `socket hang up`) | the model produced nothing, timed out (`Request timed out.: AggregateError (ETIMEDOUT)`), or dropped before finishing | yes |
+| `error` `PI_AI_ERROR` / `EMPTY_RESPONSE` / transient timeout or transport (`ETIMEDOUT`, `TIMEOUT`, `ECONNRESET`, `EAI_AGAIN`, `UND_ERR_*_TIMEOUT`, `TRANSPORT`, `fetch failed`, `socket hang up`, `terminated` with `UNKNOWN`) | the model produced nothing, timed out (`Request timed out.: AggregateError (ETIMEDOUT)`), or dropped before finishing | yes |
 | `aborted` + cause `user` | you pressed stop | no |
 | `error` (any other code) / `completed` / `max-tokens` | finished business | no |
 | last turn closed, goal phase `active` | goal in progress, disarmed by the restart | yes (re-arm) |
@@ -105,10 +105,12 @@ the scan loads when needed.
 
 A continued turn that ends with `PI_AI_ERROR` / `EMPTY_RESPONSE` / `TIMEOUT`
 (or the text `The model failed to generate a response.` / `Request timed out.:
-AggregateError (ETIMEDOUT)`) produced nothing or timed out, so the thread is
-still waiting: the plugin sends `continue` again, with exponential backoff and
-jitter (`retryBackoffMs`, capped at 30s), up to `maxAttempts` (default 4 — one
-try plus three retries) and then logs the give-up and moves on.
+AggregateError (ETIMEDOUT)` / `terminated` with code `UNKNOWN`, which the UI
+shows as "This turn failed" above `terminated`) produced nothing or dropped
+before finishing, so the thread is still waiting: the plugin sends `continue`
+again, with exponential backoff and jitter (`retryBackoffMs`, capped at 30s),
+up to `maxAttempts` (default 4 — one try plus three retries) and then logs the
+give-up and moves on.
 
 Every other failure — auth, context overflow, a provider error after DSH's own
 retries — stops immediately: a boot loop must not hammer a broken route. The
