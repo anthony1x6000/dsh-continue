@@ -18,6 +18,10 @@ export interface ContinueOptions {
   maxAttempts: number
   /** Base delay of the exponential backoff between no-response/timeout retries. */
   retryBackoffMs: number
+  /** First delay of the linear rate-limit retry schedule (5s, 10s, 15s, ...). */
+  rateLimitBackoffMs: number
+  /** Total retries sent for a rate-limited turn before giving up. */
+  rateLimitMaxAttempts: number
   /** How long to wait for the continued turn to report its end; 0 returns at once. */
   settleTimeoutMs: number
   /** Whether interrupted subagent children are continued too. */
@@ -38,6 +42,8 @@ export interface ContinueConfig {
   startupDelayMs?: number
   maxAttempts?: number
   retryBackoffMs?: number
+  rateLimitBackoffMs?: number
+  rateLimitMaxAttempts?: number
   settleTimeoutMinutes?: number
   continueSubagents?: boolean
   maxSubagentSessions?: number
@@ -48,7 +54,7 @@ export interface ContinueConfig {
 export interface TurnEndReason {
   kind?: string
   reason?: { kind?: string }
-  error?: { message?: string, code?: string }
+  error?: { message?: string, code?: string, status?: number, providerRetryAfterMs?: number }
 }
 
 /** Why a turn counts as interrupted. */
@@ -62,8 +68,11 @@ export declare const inject: readonly string[]
 /** Normalize profile config into {@link ContinueOptions}. */
 export declare function normalizeConfig(config?: ContinueConfig): ContinueOptions
 
-/** Whether a turn-end reason means the model produced no response, timed out, ended terminated, or hit a transient drop. */
+/** Whether a turn-end reason means the model produced no response, timed out, ended terminated, hit a transient drop, or was rate limited. */
 export declare function isNoResponseFailure(reason: TurnEndReason | undefined): boolean
+
+/** Whether a turn-end reason is a provider rate-limit failure (HTTP 429 / rate_limit_error). */
+export declare function isRateLimitFailure(reason: TurnEndReason | undefined): boolean
 
 /** Classify the last turn of a session log. */
 export declare function inFlightTurn(events: readonly { type?: string, time?: number, data?: unknown }[]): InFlightTurn | undefined
@@ -97,6 +106,9 @@ export declare function isResumableHeader(header: { cwd?: string, origin?: strin
 
 /** Delay before retrying a no-response/timeout attempt: exponential, jittered, capped. */
 export declare function retryDelay(baseMs: number, attempt: number): number
+
+/** Delay before one rate-limit retry: linear (5s, 10s, 15s, ... for base 5000). */
+export declare function rateLimitDelay(baseMs: number, retry: number): number
 
 /** Scan stored sessions once and continue the interrupted ones. */
 export declare function runContinue(

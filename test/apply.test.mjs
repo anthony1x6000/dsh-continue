@@ -3,7 +3,7 @@
 // the provider is down.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { apply, inject, normalizeConfig, runContinue } from '../lib/index.js'
+import { apply, inject, normalizeConfig, rateLimitDelay, runContinue } from '../lib/index.js'
 
 const MINUTE = 60_000
 const NOW = 1_000_000_000
@@ -26,6 +26,19 @@ const noResponseTurn = (time) => [
 const timeoutTurn = (time) => [
   { type: 'turn/start', time, data: { turn: 1 } },
   { type: 'turn/end', time, data: { turn: 1, reason: { kind: 'error', error: { message: 'Request timed out.: AggregateError (ETIMEDOUT)', code: 'TIMEOUT' } } } },
+]
+const rateLimitReason = {
+  kind: 'error',
+  error: {
+    message: '429: {"type":"rate_limit_error","message":"Rate limit exceeded. Please try again later."}',
+    code: 'RATE_LIMIT',
+    status: 429,
+    providerRetryAfterMs: 36000,
+  },
+}
+const rateLimitedTurn = (time) => [
+  { type: 'turn/start', time, data: { turn: 1 } },
+  { type: 'turn/end', time, data: { turn: 1, reason: rateLimitReason } },
 ]
 
 const goalChange = (time, phase = 'active', revision = 1) => ({
@@ -58,6 +71,18 @@ function fakeHost(entries, {
   const resolves = []
   const subagentPrompts = []
   const logs = { info: [], warn: [] }
+  const waiters = new Set()
+  const notify = () => {
+    for (const waiter of [...waiters]) {
+      if (!waiter.check()) continue
+      waiters.delete(waiter)
+      waiter.resolve()
+    }
+  }
+  const waitFor = (check) => new Promise((resolve) => {
+    waiters.add({ check, resolve })
+    notify()
+  })
   const byId = new Map(entries.map((entry) => [entry.header.id, entry.events]))
   const loaded = (id) => live.includes(id) || running.includes(id)
   const listeners = new Map()
@@ -76,8 +101,14 @@ function fakeHost(entries, {
   }
   const ctx = {
     logger: {
-      info: (line) => logs.info.push(String(line)),
-      warn: (line) => logs.warn.push(String(line)),
+      info: (line) => {
+        logs.info.push(String(line))
+        notify()
+      },
+      warn: (line) => {
+        logs.warn.push(String(line))
+        notify()
+      },
     },
     sessions: { get: (id) => (loaded(id) ? { id } : undefined) },
     agents: {
@@ -124,6 +155,7 @@ function fakeHost(entries, {
               throw new Error('subagent tree root is not live')
             }
             subagentPrompts.push(request)
+            notify()
             settle(request.childSessionId)
             return { messageId: `m-${request.childSessionId}` }
           },
@@ -159,6 +191,7 @@ function fakeHost(entries, {
         signal.throwIfAborted()
         if (failing.includes(request.sessionId)) throw new Error('provider down')
         prompts.push(request)
+        notify()
         if (!live.includes(request.sessionId)) live.push(request.sessionId)
         settle(request.sessionId)
         return { accepted: true }
@@ -169,7 +202,14 @@ function fakeHost(entries, {
   const finish = (id, reason = { kind: 'completed' }) => {
     emit('session/event', sessionOf(id), { type: 'turn/end', time: Date.now(), data: { turn: 2, reason } })
   }
-  return { ctx, prompts, resumes, resolves, subagentPrompts, logs, finish }
+  const waitForPrompts = (count) => waitFor(() => prompts.length >= count)
+  const waitForSubagentPrompts = (count) => waitFor(() => subagentPrompts.length >= count)
+  const waitForInfo = (pattern) => waitFor(() => logs.info.some((line) => pattern.test(line)))
+  const waitForWarn = (pattern) => waitFor(() => logs.warn.some((line) => pattern.test(line)))
+  return {
+    ctx, prompts, resumes, resolves, subagentPrompts, logs, finish,
+    waitForPrompts, waitForSubagentPrompts, waitForInfo, waitForWarn,
+  }
 }
 
 const options = (overrides = {}) => normalizeConfig({ staggerMs: 0, maxSessions: 5, retryBackoffMs: 0, ...overrides })
@@ -397,6 +437,90 @@ test('a timed-out continue is retried', async () => {
 
   assert.equal(host.prompts.length, 2)
   assert.match(host.logs.info.join('\n'), /continued interrupted session s-timeout-retry/)
+})
+
+test('rate-limit retry defaults are the linear 5s, 10s, 15s, ... schedule', () => {
+  const defaults = normalizeConfig()
+  assert.equal(defaults.rateLimitMaxAttempts, 12)
+  assert.equal(rateLimitDelay(defaults.rateLimitBackoffMs, 1), 5000)
+  assert.equal(rateLimitDelay(defaults.rateLimitBackoffMs, 2), 10000)
+  assert.equal(rateLimitDelay(defaults.rateLimitBackoffMs, 3), 15000)
+  assert.equal(rateLimitDelay(defaults.rateLimitBackoffMs, 4), 20000)
+})
+
+test('a rate-limited session is continued and retried with linear delays', async () => {
+  const host = fakeHost([
+    { header: header('s-rate-limited'), events: [...request(NOW - 2 * MINUTE), ...rateLimitedTurn(NOW - 2 * MINUTE)] },
+  ], { turns: { 's-rate-limited': [rateLimitReason, rateLimitReason, { kind: 'completed' }] } })
+
+  await runContinue(host.ctx, options({ rateLimitBackoffMs: 0 }), NOW)
+
+  assert.equal(host.prompts.length, 3, 'the initial continue plus two rate-limit retries')
+  assert.match(host.logs.info.join('\n'), /continued interrupted session s-rate-limited/)
+  assert.match(host.logs.warn.join('\n'), /rate limited/i)
+})
+
+test('rate-limit retries stop at rateLimitMaxAttempts and report giving up', async () => {
+  const host = fakeHost([
+    { header: header('s-still-limited'), events: rateLimitedTurn(NOW - 2 * MINUTE) },
+  ], { turns: { 's-still-limited': [rateLimitReason, rateLimitReason, rateLimitReason, rateLimitReason] } })
+
+  await runContinue(host.ctx, options({ rateLimitBackoffMs: 0, rateLimitMaxAttempts: 2 }), NOW)
+
+  assert.equal(host.prompts.length, 3, 'the initial continue plus two rate-limit retries')
+  assert.match(host.logs.warn.join('\n'), /giving up/i)
+})
+
+test('a live rate-limit failure is continued automatically and retried', async () => {
+  const host = fakeHost([
+    { header: header('s-live-rate-limit'), events: [...request(NOW - 2 * MINUTE), ...rateLimitedTurn(NOW - 2 * MINUTE)] },
+  ], { turns: { 's-live-rate-limit': [rateLimitReason, { kind: 'completed' }] } })
+  const dispose = apply(host.ctx, { startupDelayMs: 60_000, rateLimitBackoffMs: 0, rateLimitMaxAttempts: 4 })
+  try {
+    host.finish('s-live-rate-limit', rateLimitReason)
+    await host.waitForPrompts(2)
+    await host.waitForInfo(/continued interrupted session s-live-rate-limit/)
+
+    assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-live-rate-limit', 's-live-rate-limit'])
+  } finally {
+    dispose()
+  }
+})
+
+test('a live rate-limit chain gives up at rateLimitMaxAttempts', async () => {
+  const host = fakeHost([
+    { header: header('s-live-give-up'), events: rateLimitedTurn(NOW - 2 * MINUTE) },
+  ], { turns: { 's-live-give-up': Array.from({ length: 5 }, () => rateLimitReason) } })
+  const dispose = apply(host.ctx, { startupDelayMs: 60_000, rateLimitBackoffMs: 0, rateLimitMaxAttempts: 2 })
+  try {
+    host.finish('s-live-give-up', rateLimitReason)
+    await host.waitForWarn(/giving up/i)
+
+    assert.equal(host.prompts.length, 2)
+  } finally {
+    dispose()
+  }
+})
+
+test('a live rate-limited subagent child is continued through subagent delivery', async () => {
+  const host = fakeHost([
+    { header: header('s-parent'), events: closedTurn(NOW - 3 * MINUTE) },
+    { header: header('s-live-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...descriptor(NOW - 2 * MINUTE), ...request(NOW - 2 * MINUTE), ...rateLimitedTurn(NOW - 2 * MINUTE)] },
+  ], {
+    live: ['s-parent'],
+    turns: { 's-live-child': [{ kind: 'completed' }] },
+  })
+  const dispose = apply(host.ctx, { startupDelayMs: 60_000, rateLimitBackoffMs: 0 })
+  try {
+    host.finish('s-live-child', rateLimitReason)
+    await host.waitForSubagentPrompts(1)
+    await host.waitForInfo(/continued interrupted session s-live-child/)
+
+    assert.deepEqual(host.prompts, [])
+    assert.deepEqual(host.subagentPrompts.map((prompt) => prompt.childSessionId), ['s-live-child'])
+  } finally {
+    dispose()
+  }
 })
 
 test('a transient transport failure is retried up to recovery', async () => {
