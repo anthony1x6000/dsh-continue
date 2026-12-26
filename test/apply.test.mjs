@@ -414,7 +414,7 @@ test('a no-response turn is retried up to maxAttempts and then reported', async 
     { header: header('s-flaky'), events: openTurn(NOW - 2 * MINUTE) },
   ], { turns: { 's-flaky': [noResponse, noResponse, noResponse, noResponse] } })
 
-  await runContinue(host.ctx, options(), NOW)
+  await runContinue(host.ctx, options({ maxAttempts: 4 }), NOW)
 
   assert.equal(host.prompts.length, 4, 'one try plus three retries')
   assert.equal(host.logs.warn.filter((line) => /no response/i.test(line)).length, 4)
@@ -860,4 +860,61 @@ test('a policy is re-evaluated before a retry and can requeue the session', asyn
   assert.equal(host.prompts.length, 2)
   assert.equal(manager.pendingCount(), 0)
   manager.dispose()
+})
+
+const droppedReason = { kind: 'error', error: { message: 'terminated', code: 'UNKNOWN' } }
+const droppedTurn = (time) => [
+  { type: 'turn/start', time, data: { turn: 1 } },
+  { type: 'turn/end', time, data: { turn: 1, reason: droppedReason } },
+]
+
+test('a live terminated turn is continued at once, then on linear steps', async () => {
+  const host = fakeHost([
+    { header: header('s-live-dropped'), events: droppedTurn(NOW - 2 * MINUTE) },
+  ], { turns: { 's-live-dropped': [droppedReason, droppedReason, { kind: 'completed' }] } })
+  const dispose = apply(host.ctx, { startupDelayMs: 60_000, retryBackoffMs: 1 })
+  try {
+    host.finish('s-live-dropped', droppedReason)
+    await host.waitForInfo(/continued interrupted session s-live-dropped/)
+
+    assert.equal(host.prompts.length, 3)
+    const waits = [...host.logs.info, ...host.logs.warn].join('\n').match(/in \d+ms/g)
+    assert.deepEqual(waits.sort(), ['in 0ms', 'in 1ms', 'in 2ms'])
+  } finally {
+    dispose()
+  }
+})
+
+test('the immediate continue is sent even while the failed turn still reads as running', async () => {
+  const host = fakeHost([
+    { header: header('s-still-running'), events: droppedTurn(NOW - 2 * MINUTE) },
+  ], { running: ['s-still-running'] })
+  const dispose = apply(host.ctx, { startupDelayMs: 60_000 })
+  try {
+    host.finish('s-still-running', droppedReason)
+    await host.waitForPrompts(1)
+  } finally {
+    dispose()
+  }
+})
+
+test('a live terminated chain gives up at maxAttempts', async () => {
+  const host = fakeHost([
+    { header: header('s-dropped-give-up'), events: droppedTurn(NOW - 2 * MINUTE) },
+  ], { turns: { 's-dropped-give-up': Array.from({ length: 5 }, () => droppedReason) } })
+  const dispose = apply(host.ctx, { startupDelayMs: 60_000, retryBackoffMs: 0, maxAttempts: 2 })
+  try {
+    host.finish('s-dropped-give-up', droppedReason)
+    await host.waitForWarn(/giving up/i)
+
+    assert.equal(host.prompts.length, 2)
+  } finally {
+    dispose()
+  }
+})
+
+test('dropped-turn retry defaults are 12 sends on 5s steps', () => {
+  const defaults = normalizeConfig()
+  assert.equal(defaults.retryBackoffMs, 5000)
+  assert.equal(defaults.maxAttempts, 12)
 })
