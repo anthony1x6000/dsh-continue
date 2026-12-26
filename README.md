@@ -14,7 +14,7 @@ through the host's subagent delivery, because the host owns those sessions and
 refuses an ordinary prompt for them. And a continue whose model answers with
 nothing or times out is retried, so a thread that hit `The model failed to
 generate a response.` or `Request timed out.: AggregateError (ETIMEDOUT)` gets
-three more tries before the plugin gives up. A live turn that hits a provider
+up to 12 tries, immediately and then 5s, 10s, 15s, ... apart. A live turn that hits a provider
 rate limit (`429: {"type":"rate_limit_error","message":"Rate limit exceeded.
 Please try again later."}`) is continued automatically after 5 seconds, then
 10, then 15, and so on. Sessions with a goal still in progress are covered too
@@ -127,16 +127,16 @@ children whose tree root was never loaded, which the host's cold restore
 refuses. Children are now restarted regardless of their parent, under a root
 the scan loads when needed.
 
-## No-response retries
+## Dropped-turn auto-continue
 
-A continued turn that ends with `PI_AI_ERROR` / `EMPTY_RESPONSE` / `TIMEOUT`
-(or the text `The model failed to generate a response.` / `Request timed out.:
-AggregateError (ETIMEDOUT)` / `terminated` with code `UNKNOWN`, which the UI
-shows as "This turn failed" above `terminated`) produced nothing or dropped
-before finishing, so the thread is still waiting: the plugin sends `continue`
-again, with exponential backoff and jitter (`retryBackoffMs`, capped at 30s),
-up to `maxAttempts` (default 4 — one try plus three retries) and then logs the
-give-up and moves on.
+A turn that ends with `PI_AI_ERROR` / `EMPTY_RESPONSE` / `TIMEOUT` / a
+transport drop (including `terminated` with code `UNKNOWN`, which the UI shows
+as "This turn failed") left the thread waiting. The plugin sends `continue`
+immediately, then after 5, 10, 15, ... seconds (linear steps of
+`retryBackoffMs`), up to `maxAttempts` sends (default 12), then logs the
+give-up. This applies live, while DSH is running, and to the boot scan.
+
+**Added in 0.6.0** — live dropped-turn auto-continue.
 
 ## Rate-limit auto-continue
 
@@ -210,8 +210,8 @@ Every field is optional; the patch below is the default installed by
         maxSessions: 5             # cap top-level sessions per boot
         staggerMs: 1500            # pause between two continues
         startupDelayMs: 5000       # wait for the server to settle after boot
-        maxAttempts: 4             # 1 try + 3 retries when no response arrives
-        retryBackoffMs: 1000       # base of the exponential retry backoff
+        maxAttempts: 12            # sends before giving up on a dropped turn
+        retryBackoffMs: 5000       # dropped-turn retry steps: now, 5s, 10s, ...
         rateLimitBackoffMs: 5000   # linear rate-limit retry steps: 5s, 10s, 15s, ...
         rateLimitMaxAttempts: 12   # rate-limit retries before giving up
         settleTimeoutMinutes: 30   # how long to wait for the turn end verdict
