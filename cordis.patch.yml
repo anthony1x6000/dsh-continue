@@ -7,9 +7,9 @@
 # restart), or ended because the model produced no response at all or the model
 # request timed out, was rate limited, or was terminated mid-stream, and its newest event is
 # younger than `maxAgeMinutes`. A continue that produces no response, times out,
-# or is terminated mid-stream is retried up to `maxAttempts`
-# (1 + 3 by default) with exponential backoff; a rate-limited turn uses the
-# linear schedule below; every other failure is logged, never retried. Interrupted subagent
+# or is terminated mid-stream is continued at once, then after
+# 5s, 10s, 15s, ... up to `maxAttempts` sends (also while DSH is running); a
+# rate-limited turn uses the linear schedule below; every other failure is logged, never retried. Interrupted subagent
 # children are restarted through subagent delivery (`continueSubagents`),
 # under their tree root (loaded idle when the boot has not loaded it);
 # one-shot children, which refuse cold resume, stay parked.
@@ -34,8 +34,8 @@
         maxSessions: 5
         staggerMs: 1500
         startupDelayMs: 5000
-        maxAttempts: 4
-        retryBackoffMs: 1000
+        maxAttempts: 12
+        retryBackoffMs: 5000
         rateLimitBackoffMs: 5000
         rateLimitMaxAttempts: 12
         settleTimeoutMinutes: 30

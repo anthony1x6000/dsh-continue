@@ -14,9 +14,9 @@ export interface ContinueOptions {
   staggerMs: number
   /** Delay after boot before the scan starts, in milliseconds. */
   startupDelayMs: number
-  /** Total attempts per session when the model produces no response or times out (1 + retries). */
+  /** Total sends per session when a turn drops with no response. */
   maxAttempts: number
-  /** Base delay of the exponential backoff between no-response/timeout retries. */
+  /** Linear step between dropped-turn retries (0, 5s, 10s, ...). */
   retryBackoffMs: number
   /** First delay of the linear rate-limit retry schedule (5s, 10s, 15s, ...). */
   rateLimitBackoffMs: number
@@ -144,9 +144,6 @@ export declare function isResumableHeader(header: { cwd?: string, origin?: strin
 export declare function routeFromEvents(
   events: readonly { type?: string, time?: number, data?: unknown }[],
 ): SessionRoute | undefined
-
-/** Delay before retrying a no-response/timeout attempt: exponential, jittered, capped. */
-export declare function retryDelay(baseMs: number, attempt: number): number
 
 /** Delay before one rate-limit retry: linear (5s, 10s, 15s, ... for base 5000). */
 export declare function rateLimitDelay(baseMs: number, retry: number): number
