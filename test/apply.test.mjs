@@ -299,7 +299,7 @@ test('a subagent child killed mid-turn is continued through subagent delivery', 
     { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...request(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
   ])
 
-  await runContinue(host.ctx, options(), NOW)
+  await runContinue(host.ctx, options({ continueSubagents: true }), NOW)
 
   assert.deepEqual(host.prompts, [], 'a subagent session is never prompted through the top-level controller')
   assert.deepEqual(host.subagentPrompts.map((prompt) => prompt.childSessionId), ['s-child'])
@@ -319,7 +319,7 @@ test('a subagent child of a session continued in the same boot is still restarte
     { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...descriptor(NOW - 3 * MINUTE), ...request(NOW - 3 * MINUTE), ...openTurn(NOW - 3 * MINUTE)] },
   ])
 
-  await runContinue(host.ctx, options(), NOW)
+  await runContinue(host.ctx, options({ continueSubagents: true }), NOW)
 
   assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-parent'])
   assert.deepEqual(host.subagentPrompts.map((prompt) => prompt.childSessionId), ['s-child'])
@@ -337,7 +337,7 @@ test('an interrupted child whose root was not continued gets its root loaded fir
     { header: header('s-child-b', { origin: 'subagent', delegationDepth: 1, parentSession: 's-root' }), events: [...descriptor(NOW - 2 * MINUTE), ...request(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
   ])
 
-  await runContinue(host.ctx, options(), NOW)
+  await runContinue(host.ctx, options({ continueSubagents: true }), NOW)
 
   assert.deepEqual(host.prompts, [], 'the root is loaded, never prompted')
   assert.deepEqual(host.resolves, ['s-root'], 'one load per distinct root')
@@ -351,7 +351,7 @@ test('a nested interrupted grandchild is restarted under its loaded root', async
     { header: header('s-grandchild', { origin: 'subagent', delegationDepth: 2, parentSession: 's-child' }), events: [...descriptor(NOW - 3 * MINUTE), ...request(NOW - 3 * MINUTE), ...openTurn(NOW - 3 * MINUTE)] },
   ])
 
-  await runContinue(host.ctx, options(), NOW)
+  await runContinue(host.ctx, options({ continueSubagents: true }), NOW)
 
   assert.deepEqual(host.resolves, ['s-root'])
   assert.deepEqual(host.subagentPrompts.map((prompt) => prompt.childSessionId), ['s-grandchild'])
@@ -367,7 +367,7 @@ test('a one-shot subagent child is not prompted: the host cannot cold-resume it'
     { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...descriptor(NOW - 2 * MINUTE), ...request(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
   ])
 
-  await runContinue(host.ctx, options(), NOW)
+  await runContinue(host.ctx, options({ continueSubagents: true }), NOW)
 
   assert.deepEqual(host.subagentPrompts.map((prompt) => prompt.childSessionId), ['s-child'])
 })
@@ -380,7 +380,7 @@ test('a continuable child killed before its first request header is still restar
     { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...descriptor(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
   ])
 
-  await runContinue(host.ctx, options(), NOW)
+  await runContinue(host.ctx, options({ continueSubagents: true }), NOW)
 
   assert.deepEqual(host.subagentPrompts.map((prompt) => prompt.childSessionId), ['s-child'])
 })
@@ -393,9 +393,41 @@ test('a mirrored child transcript that never talked to a model is left alone', a
     { header: header('s-mirror', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: openTurn(NOW - 2 * MINUTE) },
   ])
 
+  await runContinue(host.ctx, options({ continueSubagents: true }), NOW)
+
+  assert.deepEqual(host.subagentPrompts, [])
+})
+
+test('by default no subagent child is continued at boot', async () => {
+  const host = fakeHost([
+    { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...descriptor(NOW - 2 * MINUTE), ...request(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
+  ])
+
   await runContinue(host.ctx, options(), NOW)
 
   assert.deepEqual(host.subagentPrompts, [])
+})
+
+test('by default a live failure continues the main session and never its subagent', async () => {
+  const limited = { kind: 'error', error: { message: 'Rate limit exceeded.', code: 'RATE_LIMIT', status: 429 } }
+  const dropped = { kind: 'error', error: { message: 'terminated', code: 'UNKNOWN' } }
+  for (const reason of [limited, dropped]) {
+    const ended = () => [...openTurn(Date.now()), { type: 'turn/end', time: Date.now(), data: { turn: 1, reason } }]
+    const host = fakeHost([
+      { header: header('s-parent'), events: ended() },
+      { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...descriptor(Date.now()), ...request(Date.now()), ...ended()] },
+    ], { live: ['s-parent', 's-child'] })
+    const dispose = apply(host.ctx, { startupDelayMs: 60_000, rateLimitBackoffMs: 0, retryBackoffMs: 0 })
+
+    host.finish('s-child', reason)
+    host.finish('s-parent', reason)
+    await host.waitForPrompts(1)
+    dispose()
+
+    assert.deepEqual(host.prompts.map((prompt) => prompt.sessionId), ['s-parent'])
+    assert.deepEqual(host.subagentPrompts, [])
+    assert.equal(host.logs.info.some((line) => line.includes('s-child') && line.includes('retrying')), false, 'no retry is armed for the child')
+  }
 })
 
 test('continueSubagents:false parks every child session', async () => {
@@ -515,7 +547,7 @@ test('a live rate-limited subagent child is continued through subagent delivery'
     live: ['s-parent'],
     turns: { 's-live-child': [{ kind: 'completed' }] },
   })
-  const dispose = apply(host.ctx, { startupDelayMs: 60_000, rateLimitBackoffMs: 0 })
+  const dispose = apply(host.ctx, { continueSubagents: true, startupDelayMs: 60_000, rateLimitBackoffMs: 0 })
   try {
     host.finish('s-live-child', rateLimitReason)
     await host.waitForSubagentPrompts(1)
@@ -579,7 +611,7 @@ test('a subagent delivery refusal is logged and not retried', async () => {
     { header: header('s-child', { origin: 'subagent', delegationDepth: 1, parentSession: 's-parent' }), events: [...request(NOW - 2 * MINUTE), ...openTurn(NOW - 2 * MINUTE)] },
   ], { subagentFailing: ['s-child'] })
 
-  await runContinue(host.ctx, options(), NOW)
+  await runContinue(host.ctx, options({ continueSubagents: true }), NOW)
 
   assert.deepEqual(host.subagentPrompts, [])
   assert.match(host.logs.warn.join('\n'), /could not continue session s-child/)

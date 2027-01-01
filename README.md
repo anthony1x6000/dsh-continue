@@ -9,8 +9,10 @@ ordinary prompt (default `continue`) to each session that was in flight, so the
 model picks its work back up instead of the thread sitting dead until you open
 it by hand.
 
-Subagent sessions are covered too: a child killed mid-delegation is restarted
-through the host's subagent delivery, because the host owns those sessions and
+Only main sessions are continued. Subagent sessions are left alone, both after a
+restart and when a live turn hits a rate limit, because every failed retry of a
+child wakes its parent with a failure notice. Set `continueSubagents: true` to
+cover them too: a child killed mid-delegation is then restarted through the host's subagent delivery, because the host owns those sessions and
 refuses an ordinary prompt for them. And a continue whose model answers with
 nothing or times out is retried, so a thread that hit `The model failed to
 generate a response.` or `Request timed out.: AggregateError (ETIMEDOUT)` gets
@@ -90,6 +92,8 @@ but no recovery happens while `enabled: false`.
 
 ## Subagent children
 
+Off by default. This section describes `continueSubagents: true`.
+
 A subagent session (`origin: subagent`, or `delegationDepth > 0`) killed
 mid-turn is restarted through `subagents.prompt(...)` — the child-session
 delivery path the host requires for them; `sessionController.prompt` answers
@@ -118,7 +122,8 @@ Two kinds of child are still left alone:
   the driver owns. (A continuable child killed before its first request
   header carries a descriptor, so this guard does not park it.)
 
-Set `continueSubagents: false` to park every child session.
+With the default `continueSubagents: false` every child session stays parked and
+its parent decides whether to message it again.
 
 **Fixed in 0.3.1** — interrupted subagents were not restarted: the scan
 skipped every child whose parent it had continued (relying on a delegation
@@ -215,7 +220,7 @@ Every field is optional; the patch below is the default installed by
         rateLimitBackoffMs: 5000   # linear rate-limit retry steps: 5s, 10s, 15s, ...
         rateLimitMaxAttempts: 12   # rate-limit retries before giving up
         settleTimeoutMinutes: 30   # how long to wait for the turn end verdict
-        continueSubagents: true    # wake interrupted subagent children too
+        continueSubagents: false   # true: wake interrupted subagent children too
         continueGoals: true        # re-arm goals whose phase is still 'active'
         maxSubagentSessions: 3     # cap subagent children per boot
         enabled: true

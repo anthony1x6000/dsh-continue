@@ -24,7 +24,7 @@ export interface ContinueOptions {
   rateLimitMaxAttempts: number
   /** How long to wait for the continued turn to report its end; 0 returns at once. */
   settleTimeoutMs: number
-  /** Whether interrupted subagent children are continued too. */
+  /** Whether subagent children are continued too, at boot and live. Default false. */
   continueSubagents: boolean
   /** Cap on subagent children continued in one boot. */
   maxSubagentSessions: number
