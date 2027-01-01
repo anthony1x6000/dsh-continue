@@ -9,8 +9,8 @@
 # younger than `maxAgeMinutes`. A continue that produces no response, times out,
 # or is terminated mid-stream is continued at once, then after
 # 5s, 10s, 15s, ... up to `maxAttempts` sends (also while DSH is running); a
-# rate-limited turn uses the linear schedule below; every other failure is logged, never retried. Interrupted subagent
-# children are restarted through subagent delivery (`continueSubagents`),
+# rate-limited turn uses the linear schedule below; every other failure is logged, never retried. Subagent children
+# are left alone; `continueSubagents: true` restarts them through subagent delivery,
 # under their tree root (loaded idle when the boot has not loaded it);
 # one-shot children, which refuse cold resume, stay parked.
 #
@@ -39,6 +39,6 @@
         rateLimitBackoffMs: 5000
         rateLimitMaxAttempts: 12
         settleTimeoutMinutes: 30
-        continueSubagents: true
+        continueSubagents: false
         maxSubagentSessions: 3
         continueGoals: true
